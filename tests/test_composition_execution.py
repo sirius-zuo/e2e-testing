@@ -273,3 +273,24 @@ class CompositionExecutionTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("--adapters", result.stdout)
         self.assertIn("--abandon", result.stdout)
+
+    def test_selected_mobile_and_desktop_units_receive_only_bound_inputs(self):
+        for surface in ("mobile", "desktop"):
+            with self.subTest(surface=surface):
+                manifest = executable_manifest()
+                manifest["execution_units"][1]["surface"] = surface
+                manifest["systems"][1]["primary_surface"] = surface
+                path = self.path.with_name(surface + ".json")
+                save_manifest(path, manifest, None)
+                dispatched = []
+
+                def dispatch(request):
+                    dispatched.append((request["surface"], request["check_ids"], request["inputs"]))
+                    outputs = {"order_id": "order-42"} if request["surface"] == "web" else {}
+                    return receipt(request, outputs=outputs)
+
+                self.assertEqual(runner()(path, dispatch, clock=lambda: self.now)["run"]["status"], "verified")
+                self.assertEqual(dispatched, [
+                    ("web", ["check-checkout"], {}),
+                    (surface, ["check-lookup"], {"order_id": "order-42"}),
+                ])

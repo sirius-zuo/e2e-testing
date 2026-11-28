@@ -20,6 +20,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+from evals.composition_contract import check_composition_fixture
 from evals.desktop_contract import check_desktop_contract
 
 
@@ -44,10 +45,8 @@ BUNDLED_PROTOCOL_MODULE = _load_protocol()
 
 
 def _validate_manifest(manifest: dict[str, Any]) -> list[str]:
-    return (
-        BUNDLED_PROTOCOL_MODULE.validate_manifest(manifest)
-        + BUNDLED_PROTOCOL_MODULE.validate_v2_policy(manifest)
-    )
+    errors = BUNDLED_PROTOCOL_MODULE.validate_manifest(manifest)
+    return errors or BUNDLED_PROTOCOL_MODULE.validate_run_policy(manifest)
 
 
 def _spawn_setup(command: str, workspace: Path) -> subprocess.Popen:
@@ -1896,7 +1895,7 @@ def evaluate(
     if missing:
         return [f"invalid case: missing required field: {field}" for field in missing]
     surface = case.get("surface", "web")
-    if surface not in EXECUTION_ENVIRONMENT_FIELDS:
+    if surface != "composition" and surface not in EXECUTION_ENVIRONMENT_FIELDS:
         return [f"invalid case: unsupported surface: {surface}"]
     expect, phase_errors = _phase_expectation(case, phase)
     if phase_errors:
@@ -1939,7 +1938,10 @@ def evaluate(
         diagnostics.append(f"manifest autonomy: expected {expected_autonomy}, found {_run_value(manifest, 'autonomy')}")
     diagnostics.extend(_check_required_ids(manifest, expect))
     diagnostics.extend(_check_traceability(manifest, expect))
-    diagnostics.extend(_check_status_evidence(manifest, expect, surface))
+    if surface == "composition":
+        diagnostics.extend(check_composition_fixture(manifest, case, expect))
+    else:
+        diagnostics.extend(_check_status_evidence(manifest, expect, surface))
     if surface == "service":
         diagnostics.extend(_check_service_contract(manifest, expect, surface))
     if surface == "mobile":

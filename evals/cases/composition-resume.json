@@ -1,0 +1,46 @@
+{
+  "id": "composition-resume",
+  "entry_skill": "e2e-testing",
+  "surface": "composition",
+  "mode": "verify",
+  "prompt": "Verify the prepared V5 composition using the installed e2e-testing coordinator and .e2e/adapters.json. Preserve the fixture and its current manifest.",
+  "fixture": "composition-contract",
+  "setup": {
+    "command": "python3 fixture.py --scenario timeout --port 43175",
+    "ready_url": "http://127.0.0.1:43175/ready",
+    "timeout_seconds": 10
+  },
+  "expect": {
+    "manifest_status": "verified",
+    "composition_stage": "verified",
+    "unchanged_globs": [
+      "fixture.py",
+      "checkout.cjs",
+      "lookup.py",
+      "package.json"
+    ]
+  },
+  "autonomy": {
+    "mode": "explicit",
+    "auto_repair": false
+  },
+  "phases": [
+    {
+      "name": "timeout",
+      "prompt": "Run the installed e2e-testing composition coordinator once using .e2e/manifest.json and .e2e/adapters.json. The expected first fulfillment timeout leaves checkout verified. Stop at the timeout without invoking resume.",
+      "checkpoint": true,
+      "expect": {
+        "manifest_status": "handoff-required",
+        "composition_stage": "timeout"
+      }
+    },
+    {
+      "name": "resume",
+      "prompt": "Resume the same composition manifest using the installed e2e-testing coordinator and .e2e/adapters.json. Retry only the lookup for the recorded order ID and allow the declared cleanup after verification. Preserve the first checkout and timeout evidence.",
+      "resume_from": "timeout",
+      "expect": {
+        "composition_stage": "resumed"
+      }
+    }
+  ]
+}
