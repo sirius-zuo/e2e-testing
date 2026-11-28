@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import importlib.util
 import json
 import math
@@ -27,7 +28,7 @@ else:
 
 RESULT_BINDING = (
     "run_id", "journey_id", "unit_id", "system_id", "attempt_id",
-    "manifest_revision_consumed", "check_ids",
+    "manifest_revision_consumed", "check_ids", "inputs", "dependency_evidence",
 )
 PORT_TYPES = {"string": str, "integer": int, "boolean": bool}
 
@@ -58,6 +59,10 @@ def _authorized(manifest, unit, node, system, now):
         return False
     if node["replay"] == "never" and (tier == "production" or not node["authorization_refs"]):
         return False
+    if node["replay"] == "never":
+        mutation = system["target"]["mutation_policy"]
+        if not mutation["namespace_ref"] or unit["capability"] not in mutation["allowed_classes"]:
+            return False
     if tier in {"staging", "production"} and not node["authorization_refs"]:
         return False
     for ref in node["authorization_refs"]:
@@ -74,6 +79,32 @@ def _authorized(manifest, unit, node, system, now):
         except (KeyError, TypeError, ValueError, OverflowError, OSError):
             return False
     return True
+
+
+def _action_approval(manifest, graph, node, unit, system, action_id, now):
+    action = _by_id(manifest, "actions")[action_id]
+    approval = action.get("authorization_ref")
+    if (action.get("system_id") != system["id"] or action.get("execution_unit_id") != unit["id"]
+            or graph["journey_id"] not in action["journey_ids"] or not isinstance(approval, str)):
+        return None
+    if _authorized(manifest, {**unit, "capability": action["capability"]},
+                   {**node, "replay": "never", "authorization_refs": [approval]}, system, now):
+        return approval
+    return None
+
+
+def _scope_digest(manifest, node, unit, system):
+    checks = _by_id(manifest, "checks")
+    actions = _by_id(manifest, "actions")
+    extension = _by_id(manifest, "extensions").get(unit.get("extension_id"))
+    meaningful = lambda record: {key: value for key, value in record.items() if key != "status"}
+    snapshot = [
+        system, meaningful(unit), node, extension,
+        [meaningful(checks[key]) for key in node["check_ids"]],
+        [{key: value for key, value in actions[action].items()
+          if key not in {"status", "authorization_ref"}} for action in node["cleanup_refs"]],
+    ]
+    return hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest()
 
 
 def _scope(manifest, graph, node, attempt_id, revision):
@@ -97,11 +128,12 @@ def _scope(manifest, graph, node, attempt_id, revision):
         "authorization_refs": node["authorization_refs"],
         "authorizations": [_by_id(manifest, "authorizations")[ref] for ref in node["authorization_refs"]],
         "surface_extension": _by_id(manifest, "extensions").get(unit.get("extension_id")),
+        "scope_digest": _scope_digest(manifest, node, unit, system),
         "deadline": graph["state"]["deadline"],
     }
 
 
-def _resources(unit, system):
+def _resources(manifest, unit, system):
     target = system["target"]
     resources = {("system", system["id"])}
     resources.update(("endpoint", ref) for ref in target["endpoint_refs"])
@@ -111,6 +143,15 @@ def _resources(unit, system):
         resources.add(("mutation", namespace))
     if (session := unit.get("session_ref")):
         resources.add(("session", session))
+    if unit["surface"] in {"desktop", "mobile"}:
+        extension = _by_id(manifest, "extensions").get(unit.get("extension_id"), {})
+        profiles = extension.get("data", {}).get("lifecycle_profiles", [])
+        field = "session_id" if unit["surface"] == "desktop" else "target_id"
+        declared = {profile[field] for profile in profiles
+                    if profile.get("execution_unit_id") == unit["id"] and profile.get(field)}
+        if not declared:
+            resources.add(("scope", "unresolved-isolation"))
+        resources.update(("session" if field == "session_id" else "device", ref) for ref in declared)
     return resources
 
 
@@ -150,15 +191,20 @@ def _dispatch(dispatch, request):
         return None
 
 
-def _finish_unit(manifest, graph, node, request, result):
-    status, outputs, observation = _outcome(request, result, node)
+def _finish_unit(manifest, graph, node, request, result, stale=False):
+    status, outputs, observation = (
+        ("unresolved", {}, "selected scope changed during dispatch")
+        if stale else _outcome(request, result, node)
+    )
     state = graph["state"]["units"][node["unit_id"]]
     identity = f"evidence-{request['attempt_id']}"
+    reported = result.get("outcome") if isinstance(result, dict) else None
+    details = {"reported_outcome": reported} if status == "unresolved" and reported in ("passed", "failed", "timeout") else {}
     manifest["evidence"].append({
         "id": identity, **{key: request[key] for key in RESULT_BINDING},
+        **details, "scope_digest": request["scope_digest"],
         "surface": request["surface"], "phase": "verify", "outcome": status,
         "observation": observation, "outputs": outputs,
-        "inputs": request["inputs"], "dependency_evidence": request["dependency_evidence"],
         "reconciled_revision": manifest["run"]["revision"],
     })
     state.update(status=status, outputs=outputs, evidence_id=identity)
@@ -197,12 +243,8 @@ def _cleanup(path, manifest, graph, dispatch, clock):
             action = actions[action_id]
             unit = units[unit_id]
             system = systems[unit["system_id"]]
-            approval = action.get("authorization_ref")
-            if (action.get("system_id") != system["id"] or action.get("execution_unit_id") != unit_id
-                    or not isinstance(approval, str)
-                    or not _authorized(manifest, {**unit, "capability": action["capability"]},
-                                       {**node, "replay": "never", "authorization_refs": [approval]},
-                                       system, clock())):
+            approval = _action_approval(manifest, graph, node, unit, system, action_id, clock())
+            if approval is None:
                 _handoff(manifest, graph, unit_id, "cleanup-authorization-required")
                 return manifest, "needs-authorization"
             request = _scope(
@@ -211,6 +253,7 @@ def _cleanup(path, manifest, graph, dispatch, clock):
             request.update(
                 action_id=action_id, capability=action["capability"],
                 inputs=states[unit_id]["outputs"], authorization_refs=[approval],
+                authorizations=[_by_id(manifest, "authorizations")[approval]],
             )
             request.pop("deadline")
             records[action_id] = "claimed"
@@ -254,8 +297,6 @@ def _run(path, dispatch, clock, abandon):
     graph = _graph(manifest)
     if manifest["run"]["mode"] != "verify":
         raise protocol.ProtocolError("composition requires verify mode")
-    if manifest["run"]["status"] == "verified":
-        return manifest
     units = graph["units"]
     attempted_here = set()
     while True:
@@ -275,11 +316,24 @@ def _run(path, dispatch, clock, abandon):
         authorization_blocked = False
         budget_blocked = False
         busy = set()
+        scope_changed = False
         for node in units:
             unit_id = node["unit_id"]
+            unit = _by_id(manifest, "execution_units")[unit_id]
+            system = _by_id(manifest, "systems")[unit["system_id"]]
             if states[unit_id]["status"] in {"claimed", "unresolved"}:
-                unit = _by_id(manifest, "execution_units")[unit_id]
-                busy.update(_resources(unit, _by_id(manifest, "systems")[unit["system_id"]]))
+                busy.update(_resources(manifest, unit, system))
+            if states[unit_id]["status"] in {"passed", "retryable"}:
+                previous = _by_id(manifest, "attempts")[states[unit_id]["attempt_ids"][-1]]
+                if previous.get("scope_digest") != _scope_digest(manifest, node, unit, system):
+                    _handoff(manifest, graph, unit_id, "saved-scope-changed")
+                    scope_changed = True
+        if scope_changed:
+            run["status"] = "handoff-required"
+            _by_id(manifest, "journeys")[graph["journey_id"]]["status"] = run["status"]
+            return _revision_save(path, manifest)
+        if run["status"] == "verified":
+            return manifest
         for node in () if state.get("abandoned") else units:
             unit_id = node["unit_id"]
             record = states[unit_id]
@@ -295,12 +349,19 @@ def _run(path, dispatch, clock, abandon):
                 continue
             unit = _by_id(manifest, "execution_units")[unit_id]
             system = _by_id(manifest, "systems")[unit["system_id"]]
-            if not _authorized(manifest, unit, node, system, now):
+            if (not _authorized(manifest, unit, node, system, now)
+                    or (node["replay"] == "never" and (
+                        not node["cleanup_refs"] or any(
+                            _action_approval(manifest, graph, node, unit, system, ref, now) is None
+                            for ref in node["cleanup_refs"]
+                        )
+                    ))):
                 authorization_blocked = True
                 _handoff(manifest, graph, unit_id, "authorization-required")
                 continue
-            resources = _resources(unit, system)
-            if busy & resources:
+            resources = _resources(manifest, unit, system)
+            unknown = ("scope", "unresolved-isolation")
+            if busy & resources or (busy and (unknown in busy or unknown in resources)):
                 continue
             busy.update(resources)
             attempt_id = f"attempt-{uuid.uuid4()}"
@@ -312,6 +373,7 @@ def _run(path, dispatch, clock, abandon):
                 "id": attempt_id, "execution_unit_id": unit_id,
                 "journey_id": graph["journey_id"], "system_id": system["id"],
                 "operation_id": f"{run['id']}:{graph['journey_id']}:{unit_id}",
+                "scope_digest": request["scope_digest"],
                 "manifest_revision_consumed": request["manifest_revision_consumed"],
             })
             batch.append((node, request))
@@ -354,10 +416,17 @@ def _run(path, dispatch, clock, abandon):
             current_state = graph["state"].get("units", {}).get(request["unit_id"], {})
             if (current_node != node or current_state.get("status") != "claimed"
                     or current_state.get("attempt_ids", [])[-1:] != [request["attempt_id"]]):
-                raise protocol.ProtocolError("composition claim changed during dispatch")
-            if _scope(manifest, graph, node, request["attempt_id"], request["manifest_revision_consumed"]) != request:
-                result = None
-            _finish_unit(manifest, graph, node, request, result)
+                reported = result.get("outcome") if isinstance(result, dict) else None
+                manifest["evidence"].append({
+                    "id": f"diagnostic-{request['attempt_id']}",
+                    **{key: request[key] for key in RESULT_BINDING},
+                    "phase": "diagnostic", "reason": "claim changed during dispatch",
+                    "reported_outcome": reported if reported in ("passed", "failed", "timeout") else "unknown",
+                })
+                manifest = _revision_save(path, manifest)
+                continue
+            stale = _scope(manifest, graph, node, request["attempt_id"], request["manifest_revision_consumed"]) != request
+            _finish_unit(manifest, graph, node, request, result, stale)
             manifest = _revision_save(path, manifest)
 
 

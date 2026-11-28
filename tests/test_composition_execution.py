@@ -21,10 +21,23 @@ def executable_manifest():
     graph = manifest["extensions"][0]["data"]
     checkout = graph["units"][0]
     checkout["authorization_refs"] = ["authorize-checkout"]
+    checkout["cleanup_refs"] = ["cleanup-order"]
+    manifest["systems"][0]["target"]["mutation_policy"] = {
+        "namespace_ref": "order-fixture", "allowed_classes": ["checkout", "remove-synthetic-order"],
+    }
     manifest["authorizations"] = [{
         "id": "authorize-checkout", "system_id": "system-primary", "unit_id": "unit-checkout",
         "capability": "checkout", "status": "approved", "target_tier": "local",
         "expires_at": "2026-12-01T00:00:00Z",
+    }, {
+        "id": "authorize-cleanup", "system_id": "system-primary", "unit_id": "unit-checkout",
+        "capability": "remove-synthetic-order", "status": "approved", "target_tier": "local",
+        "expires_at": "2026-12-01T00:00:00Z",
+    }]
+    manifest["actions"] = [{
+        "id": "cleanup-order", "capability": "remove-synthetic-order",
+        "journey_ids": ["journey-checkout"], "system_id": "system-primary",
+        "execution_unit_id": "unit-checkout", "authorization_ref": "authorize-cleanup",
     }]
     return manifest
 
@@ -33,7 +46,7 @@ def receipt(request, outcome="passed", outputs=None):
     return {
         **{key: request[key] for key in (
             "run_id", "journey_id", "unit_id", "system_id", "attempt_id",
-            "manifest_revision_consumed", "check_ids",
+            "manifest_revision_consumed", "check_ids", "inputs", "dependency_evidence",
         )},
         "outcome": outcome,
         "outputs": outputs or {},
@@ -49,7 +62,14 @@ class CompositionExecutionTests(unittest.TestCase):
         self.now = 1795824000.0
 
     def execute(self, dispatch, **options):
-        return runner()(self.path, dispatch, clock=lambda: self.now, **options)
+        explicit_cleanup = options.pop("explicit_cleanup", False)
+
+        def scoped_dispatch(request):
+            if request.get("action_id") and not explicit_cleanup:
+                return {**receipt(request), "action_id": request["action_id"]}
+            return dispatch(request)
+
+        return runner()(self.path, scoped_dispatch, clock=lambda: self.now, **options)
 
     def test_resume_only_retries_lookup_with_saved_order(self):
         save_manifest(self.path, executable_manifest(), None)
@@ -71,7 +91,7 @@ class CompositionExecutionTests(unittest.TestCase):
             ("unit-checkout", {}), ("unit-lookup", {"order_id": "order-42"}),
             ("unit-lookup", {"order_id": "order-42"}),
         ])
-        self.assertEqual(len({attempt["id"] for attempt in resumed["attempts"]}), 3)
+        self.assertEqual(len({attempt["id"] for attempt in resumed["attempts"] if not attempt.get("action_id")}), 3)
 
     def test_interrupted_checkout_cannot_be_dispatched_again(self):
         save_manifest(self.path, executable_manifest(), None)
@@ -119,17 +139,6 @@ class CompositionExecutionTests(unittest.TestCase):
 
     def test_cleanup_waits_for_lookup_then_runs_once(self):
         manifest = executable_manifest()
-        manifest["extensions"][0]["data"]["units"][0]["cleanup_refs"] = ["cleanup-order"]
-        manifest["actions"] = [{
-            "id": "cleanup-order", "capability": "remove-synthetic-order",
-            "journey_ids": ["journey-checkout"], "system_id": "system-primary",
-            "execution_unit_id": "unit-checkout", "authorization_ref": "authorize-cleanup",
-        }]
-        manifest["authorizations"].append({
-            "id": "authorize-cleanup", "system_id": "system-primary", "unit_id": "unit-checkout",
-            "capability": "remove-synthetic-order", "status": "approved", "target_tier": "local",
-            "expires_at": "2026-12-01T00:00:00Z",
-        })
         save_manifest(self.path, manifest, None)
         calls = []
 
@@ -137,14 +146,15 @@ class CompositionExecutionTests(unittest.TestCase):
             calls.append((request["unit_id"], request.get("action_id")))
             if request.get("action_id"):
                 self.assertEqual(request["inputs"], {"order_id": "order-42"})
+                self.assertEqual([item["id"] for item in request["authorizations"]], ["authorize-cleanup"])
                 return {**receipt(request), "action_id": "cleanup-order"}
             if request["unit_id"] == "unit-checkout":
                 return receipt(request, outputs={"order_id": "order-42"})
             return receipt(request, "timeout" if len(calls) == 2 else "passed")
 
-        self.assertEqual(self.execute(dispatch)["run"]["status"], "handoff-required")
+        self.assertEqual(self.execute(dispatch, explicit_cleanup=True)["run"]["status"], "handoff-required")
         self.assertEqual(len(calls), 2)
-        self.assertEqual(self.execute(dispatch)["run"]["status"], "verified")
+        self.assertEqual(self.execute(dispatch, explicit_cleanup=True)["run"]["status"], "verified")
         self.assertEqual(calls, [
             ("unit-checkout", None), ("unit-lookup", None), ("unit-lookup", None),
             ("unit-checkout", "cleanup-order"),
@@ -253,6 +263,7 @@ class CompositionExecutionTests(unittest.TestCase):
         self.assertEqual(result["run"]["status"], "handoff-required")
         self.assertNotEqual(result["execution_units"][0].get("status"), "verified")
         self.assertEqual(result["evidence"][-1]["outcome"], "unresolved")
+        self.assertEqual(result["evidence"][-1]["reported_outcome"], "passed")
 
     def test_cannot_seed_completed_checkout_without_bound_evidence(self):
         manifest = executable_manifest()
@@ -285,6 +296,8 @@ class CompositionExecutionTests(unittest.TestCase):
                 dispatched = []
 
                 def dispatch(request):
+                    if request.get("action_id"):
+                        return {**receipt(request), "action_id": request["action_id"]}
                     dispatched.append((request["surface"], request["check_ids"], request["inputs"]))
                     outputs = {"order_id": "order-42"} if request["surface"] == "web" else {}
                     return receipt(request, outputs=outputs)
@@ -294,3 +307,60 @@ class CompositionExecutionTests(unittest.TestCase):
                     ("web", ["check-checkout"], {}),
                     (surface, ["check-lookup"], {"order_id": "order-42"}),
                 ])
+
+    def test_resume_refuses_changed_checkout_target(self):
+        save_manifest(self.path, executable_manifest(), None)
+
+        def dispatch(request):
+            if request["unit_id"] == "unit-checkout":
+                return receipt(request, outputs={"order_id": "order-42"})
+            return receipt(request, "timeout")
+
+        self.execute(dispatch)
+        changed = load_manifest(self.path)
+        changed["systems"][0]["target"]["endpoint_refs"] = ["replacement-endpoint"]
+        save_manifest(self.path, changed, changed["run"]["revision"])
+        calls = []
+        result = self.execute(lambda request: calls.append(request), explicit_cleanup=True)
+        self.assertEqual(calls, [])
+        self.assertEqual(result["run"]["status"], "handoff-required")
+
+    def test_mutation_requires_declared_namespace_and_capability(self):
+        manifest = executable_manifest()
+        manifest["systems"][0]["target"]["mutation_policy"] = {"namespace_ref": None, "allowed_classes": []}
+        save_manifest(self.path, manifest, None)
+        calls = []
+        result = self.execute(lambda request: calls.append(request))
+        self.assertEqual(calls, [])
+        self.assertEqual(result["run"]["status"], "needs-authorization")
+
+    def test_lookup_receipt_cannot_substitute_another_order(self):
+        save_manifest(self.path, executable_manifest(), None)
+
+        def dispatch(request):
+            if request["unit_id"] == "unit-checkout":
+                return receipt(request, outputs={"order_id": "order-42"})
+            return {**receipt(request), "inputs": {"order_id": "order-other"}}
+
+        self.assertEqual(self.execute(dispatch)["run"]["status"], "handoff-required")
+
+    def test_verified_run_label_requires_selected_evidence_and_cleanup(self):
+        manifest = executable_manifest()
+        manifest["run"]["status"] = "verified"
+        with self.assertRaisesRegex(ProtocolError, "composition"):
+            save_manifest(self.path, manifest, None)
+
+    def test_shared_desktop_session_in_surface_profile_conflicts(self):
+        resources = importlib.import_module(runner().__module__)._resources
+        manifest = executable_manifest()
+        first, second = manifest["execution_units"]
+        systems = manifest["systems"]
+        for unit, system in zip((first, second), systems, strict=True):
+            unit["surface"] = "desktop"
+            system["target"]["endpoint_refs"] = [system["id"]]
+            manifest["extensions"].append({
+                "id": unit["id"] + "-desktop", "namespace": "e2e.desktop",
+                "data": {"lifecycle_profiles": [{"execution_unit_id": unit["id"], "session_id": "session-shared"}]},
+            })
+            unit["extension_id"] = unit["id"] + "-desktop"
+        self.assertIn(("session", "session-shared"), resources(manifest, first, systems[0]) & resources(manifest, second, systems[1]))

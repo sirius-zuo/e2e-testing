@@ -12,7 +12,7 @@ async function verify() {
     await page.goto(request.system.target.endpoint_refs[0]);
     await page.getByRole('button', { name: 'Place order', exact: true }).click();
     const fields = ['run_id', 'journey_id', 'unit_id', 'system_id', 'attempt_id',
-      'manifest_revision_consumed', 'check_ids'];
+      'manifest_revision_consumed', 'check_ids', 'inputs', 'dependency_evidence'];
     const result = Object.fromEntries(fields.map(key => [key, request[key]]));
     try {
       await page.getByRole('heading', { name: 'Order confirmed', exact: true }).waitFor({ timeout: 800 });

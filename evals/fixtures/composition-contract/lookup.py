@@ -19,6 +19,7 @@ else:
     raise ValueError("unexpected fixture check scope")
 result = {key: request[key] for key in (
     "run_id", "journey_id", "unit_id", "system_id", "attempt_id", "manifest_revision_consumed", "check_ids",
+    "inputs", "dependency_evidence",
 )}
 if action_id:
     result["action_id"] = action_id

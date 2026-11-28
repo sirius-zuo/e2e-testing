@@ -56,9 +56,27 @@ def _state_errors(manifest, graph, units, execution_units):
             "system_id": expected["system_id"], "check_ids": units[unit_id]["check_ids"],
             "attempt_id": ids[-1], "outcome": status, "phase": "verify",
             "manifest_revision_consumed": attempts.get(ids[-1], {}).get("manifest_revision_consumed"),
+            "scope_digest": attempts.get(ids[-1], {}).get("scope_digest"),
             "outputs": record.get("outputs"),
         }.items()):
             errors.append(f"unbound result for {unit_id}")
+        inputs, dependencies = {}, {}
+        for edge in graph["edges"]:
+            if edge["successor"] != unit_id:
+                continue
+            upstream = records.get(edge["predecessor"], {})
+            if not isinstance(upstream, dict) or upstream.get("status") != "passed":
+                errors.append(f"missing completed dependency for {unit_id}")
+                continue
+            dependencies[edge["predecessor"]] = upstream.get("evidence_id")
+            outputs = upstream.get("outputs")
+            for binding in edge["bindings"]:
+                if not isinstance(outputs, dict) or binding["output"] not in outputs:
+                    errors.append(f"missing bound output for {unit_id}")
+                else:
+                    inputs[binding["input"]] = outputs[binding["output"]]
+        if item.get("inputs") != inputs or item.get("dependency_evidence") != dependencies:
+            errors.append(f"result has invalid dependency bindings for {unit_id}")
     expected_actions = {action_id for unit in units.values() for action_id in unit["cleanup_refs"]}
     for action_id, outcome in cleanup.items():
         if action_id not in expected_actions or outcome not in ("claimed", "passed", "unresolved"):
@@ -71,6 +89,15 @@ def _state_errors(manifest, graph, units, execution_units):
             for item in evidence.values()
         ):
             errors.append(f"unbound cleanup result for {action_id}")
+    journey = next(item for item in manifest["journeys"] if item["id"] == graph["journey_id"])
+    run_verified = manifest["run"].get("status") == "verified"
+    if run_verified or journey.get("status") == "verified":
+        if (not run_verified or journey.get("status") != "verified"
+                or state.get("abandoned")
+                or any(not isinstance(records.get(unit_id), dict) or records[unit_id].get("status") != "passed"
+                       for unit_id in units)
+                or any(cleanup.get(action_id) != "passed" for action_id in expected_actions)):
+            errors.append("verified aggregate requires all selected results and cleanup")
     return errors
 
 
