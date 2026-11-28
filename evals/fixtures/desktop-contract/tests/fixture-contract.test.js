@@ -1,9 +1,30 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
+const { readFileSync, readdirSync } = require('node:fs');
 const path = require('node:path');
 
 const root = path.resolve(__dirname, '..');
+
+for (const [platform, format] of [['macos', 'app'], ['windows', 'msix']]) {
+  test(`Electron ${platform} has distinct prior and candidate artifacts`, () => {
+    const artifacts = path.join(root, 'desktop', 'artifacts');
+    const priorName = `electron-${platform}-prior.json`;
+    assert.ok(readdirSync(artifacts).includes(priorName), `missing ${priorName}`);
+    const prior = JSON.parse(readFileSync(path.join(artifacts, priorName), 'utf8'));
+    const candidate = JSON.parse(readFileSync(path.join(artifacts, `electron-${platform}-candidate.json`), 'utf8'));
+    assert.equal(prior.application_id, candidate.application_id);
+    assert.equal(prior.platform, platform);
+    assert.equal(prior.format, format);
+    assert.equal(prior.role, 'prior');
+    assert.equal(prior.fixture, true);
+    for (const field of ['artifact_id', 'version', 'build', 'sha256']) {
+      assert.ok(prior[field], `missing prior ${field}`);
+      assert.notEqual(prior[field], candidate[field]);
+    }
+  });
+}
+
 function run(driver, platform, appKind, scenario) {
   return spawnSync(process.execPath, [
     'test-support/desktop-driver.js', '--driver', driver,
