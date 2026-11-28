@@ -1,0 +1,420 @@
+"""Durable orchestration of selected Protocol 2 surface checks."""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import importlib.util
+import json
+import math
+import subprocess
+import sys
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from pathlib import Path
+
+if __package__:
+    from . import e2e_protocol as protocol
+else:
+    spec = importlib.util.spec_from_file_location(
+        "_composition_protocol", Path(__file__).with_name("e2e_protocol.py")
+    )
+    protocol = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(protocol)
+
+
+RESULT_BINDING = (
+    "run_id", "journey_id", "unit_id", "system_id", "attempt_id",
+    "manifest_revision_consumed", "check_ids",
+)
+PORT_TYPES = {"string": str, "integer": int, "boolean": bool}
+
+
+def _by_id(manifest, collection):
+    return {item["id"]: item for item in manifest[collection]}
+
+
+def _graph(manifest):
+    errors = protocol.validate_manifest(manifest)
+    if not errors:
+        errors = protocol.validate_run_policy(manifest)
+    if errors:
+        raise protocol.ProtocolError("invalid composition: " + "; ".join(errors))
+    for entry in manifest["extensions"]:
+        if entry["namespace"] == "e2e.composition":
+            return entry["data"]
+    raise protocol.ProtocolError("composition extension is required")
+
+
+def _revision_save(path, manifest):
+    return protocol.save_manifest(path, manifest, manifest["run"]["revision"])
+
+
+def _authorized(manifest, unit, node, system, now):
+    tier = system["target"]["tier"]
+    if tier == "unspecified":
+        return False
+    if node["replay"] == "never" and (tier == "production" or not node["authorization_refs"]):
+        return False
+    if tier in {"staging", "production"} and not node["authorization_refs"]:
+        return False
+    for ref in node["authorization_refs"]:
+        approval = _by_id(manifest, "authorizations").get(ref, {})
+        if any(approval.get(key) != value for key, value in {
+            "unit_id": unit["id"], "system_id": system["id"], "target_tier": tier,
+            "capability": unit["capability"], "status": "approved",
+        }.items()):
+            return False
+        try:
+            expiration = datetime.fromisoformat(approval["expires_at"])
+            if expiration.utcoffset() is None or expiration.timestamp() <= now:
+                return False
+        except (KeyError, TypeError, ValueError, OverflowError, OSError):
+            return False
+    return True
+
+
+def _scope(manifest, graph, node, attempt_id, revision):
+    unit = _by_id(manifest, "execution_units")[node["unit_id"]]
+    system = _by_id(manifest, "systems")[unit["system_id"]]
+    state = graph["state"]["units"]
+    inputs, sources = {}, {}
+    for edge in graph["edges"]:
+        if edge["successor"] == unit["id"]:
+            origin = state[edge["predecessor"]]
+            sources[edge["predecessor"]] = origin["evidence_id"]
+            for binding in edge["bindings"]:
+                inputs[binding["input"]] = origin["outputs"][binding["output"]]
+    return {
+        "run_id": manifest["run"]["id"], "journey_id": graph["journey_id"],
+        "unit_id": unit["id"], "system_id": system["id"], "attempt_id": attempt_id,
+        "manifest_revision_consumed": revision, "check_ids": node["check_ids"],
+        "surface": unit["surface"], "capability": unit["capability"],
+        "system": system, "inputs": inputs, "dependency_evidence": sources,
+        "checks": [_by_id(manifest, "checks")[check_id] for check_id in node["check_ids"]],
+        "authorization_refs": node["authorization_refs"],
+        "authorizations": [_by_id(manifest, "authorizations")[ref] for ref in node["authorization_refs"]],
+        "surface_extension": _by_id(manifest, "extensions").get(unit.get("extension_id")),
+        "deadline": graph["state"]["deadline"],
+    }
+
+
+def _resources(unit, system):
+    target = system["target"]
+    resources = {("system", system["id"])}
+    resources.update(("endpoint", ref) for ref in target["endpoint_refs"])
+    if not target["endpoint_refs"]:
+        resources.add(("scope", "undeclared-endpoint"))
+    if (namespace := target["mutation_policy"].get("namespace_ref")):
+        resources.add(("mutation", namespace))
+    if (session := unit.get("session_ref")):
+        resources.add(("session", session))
+    return resources
+
+
+def _handoff(manifest, graph, unit_id, reason):
+    identity = f"handoff-{graph['journey_id']}-{unit_id}-{reason}"
+    if identity not in _by_id(manifest, "handoffs"):
+        manifest["handoffs"].append({
+            "id": identity, "journey_ids": [graph["journey_id"]],
+            "execution_unit_id": unit_id, "reason": reason,
+        })
+
+
+def _outcome(request, result, node):
+    if not isinstance(result, dict) or any(result.get(key) != request[key] for key in RESULT_BINDING):
+        return "unresolved", {}, "result binding mismatch"
+    observation = result.get("observation")
+    if not isinstance(observation, str) or not observation.strip():
+        return "unresolved", {}, "missing observation"
+    if result.get("outcome") == "timeout" and node["replay"] == "read-only-timeout":
+        return "retryable", {}, observation
+    if result.get("outcome") != "passed":
+        return ("unresolved" if node["replay"] == "never" else "failed"), {}, observation
+    outputs = result.get("outputs")
+    declared = {port["name"]: PORT_TYPES[port["type"]] for port in node["outputs"]}
+    if not isinstance(outputs, dict) or set(outputs) != set(declared) or any(
+        type(outputs[key]) is not kind or (kind is str and not outputs[key].strip())
+        for key, kind in declared.items()
+    ):
+        return "unresolved", {}, "missing or invalid declared output"
+    return "passed", outputs, observation
+
+
+def _dispatch(dispatch, request):
+    try:
+        return dispatch(copy.deepcopy(request))
+    except Exception:
+        return None
+
+
+def _finish_unit(manifest, graph, node, request, result):
+    status, outputs, observation = _outcome(request, result, node)
+    state = graph["state"]["units"][node["unit_id"]]
+    identity = f"evidence-{request['attempt_id']}"
+    manifest["evidence"].append({
+        "id": identity, **{key: request[key] for key in RESULT_BINDING},
+        "surface": request["surface"], "phase": "verify", "outcome": status,
+        "observation": observation, "outputs": outputs,
+        "inputs": request["inputs"], "dependency_evidence": request["dependency_evidence"],
+        "reconciled_revision": manifest["run"]["revision"],
+    })
+    state.update(status=status, outputs=outputs, evidence_id=identity)
+    if status == "passed":
+        _by_id(manifest, "execution_units")[node["unit_id"]]["status"] = "verified"
+        for check_id in node["check_ids"]:
+            _by_id(manifest, "checks")[check_id]["status"] = "passed"
+    elif status != "retryable":
+        _handoff(manifest, graph, node["unit_id"], status)
+
+
+def run_composition(path, dispatch, *, clock=None, abandon=False) -> dict:
+    """Run one invocation, stopping retries at the next resume boundary."""
+    path = Path(path)
+    clock = clock or time.time
+    with protocol._manifest_lock(path.with_name(path.name + ".composition")):
+        return _run(path, dispatch, clock, abandon)
+
+
+def _cleanup(path, manifest, graph, dispatch, clock):
+    states = graph["state"]["units"]
+    records = graph["state"].setdefault("cleanup", {})
+    actions = _by_id(manifest, "actions")
+    units = _by_id(manifest, "execution_units")
+    systems = _by_id(manifest, "systems")
+    for node in graph["units"]:
+        unit_id = node["unit_id"]
+        if states[unit_id]["status"] != "passed":
+            continue
+        for action_id in node["cleanup_refs"]:
+            if records.get(action_id) == "passed":
+                continue
+            if action_id in records:
+                _handoff(manifest, graph, unit_id, "cleanup-unresolved")
+                return manifest, "handoff-required"
+            action = actions[action_id]
+            unit = units[unit_id]
+            system = systems[unit["system_id"]]
+            approval = action.get("authorization_ref")
+            if (action.get("system_id") != system["id"] or action.get("execution_unit_id") != unit_id
+                    or not isinstance(approval, str)
+                    or not _authorized(manifest, {**unit, "capability": action["capability"]},
+                                       {**node, "replay": "never", "authorization_refs": [approval]},
+                                       system, clock())):
+                _handoff(manifest, graph, unit_id, "cleanup-authorization-required")
+                return manifest, "needs-authorization"
+            request = _scope(
+                manifest, graph, node, f"attempt-{uuid.uuid4()}", manifest["run"]["revision"] + 1
+            )
+            request.update(
+                action_id=action_id, capability=action["capability"],
+                inputs=states[unit_id]["outputs"], authorization_refs=[approval],
+            )
+            request.pop("deadline")
+            records[action_id] = "claimed"
+            manifest["attempts"].append({
+                "id": request["attempt_id"], "execution_unit_id": unit_id,
+                "journey_id": graph["journey_id"], "system_id": system["id"],
+                "action_id": action_id, "phase": "cleanup",
+                "manifest_revision_consumed": request["manifest_revision_consumed"],
+            })
+            manifest = _revision_save(path, manifest)
+            result = _dispatch(dispatch, request)
+            graph = _graph(manifest)
+            records = graph["state"]["cleanup"]
+            states = graph["state"]["units"]
+            observation = result.get("observation") if isinstance(result, dict) else None
+            passed = bool(
+                isinstance(observation, str) and observation.strip()
+                and result.get("action_id") == action_id and result.get("outcome") == "passed"
+                and all(result.get(key) == request[key] for key in RESULT_BINDING)
+            )
+            records[action_id] = "passed" if passed else "unresolved"
+            manifest["evidence"].append({
+                "id": f"evidence-{request['attempt_id']}",
+                **{key: request[key] for key in RESULT_BINDING},
+                "phase": "cleanup", "action_id": action_id,
+                "outcome": records[action_id], "observation": observation or "cleanup result unavailable",
+            })
+            if not passed:
+                _handoff(manifest, graph, unit_id, "cleanup-unresolved")
+            manifest = _revision_save(path, manifest)
+            graph = _graph(manifest)
+            records = graph["state"]["cleanup"]
+            states = graph["state"]["units"]
+            if not passed:
+                return manifest, "handoff-required"
+    return manifest, "verified"
+
+
+def _run(path, dispatch, clock, abandon):
+    manifest = protocol.load_manifest(path)
+    graph = _graph(manifest)
+    if manifest["run"]["mode"] != "verify":
+        raise protocol.ProtocolError("composition requires verify mode")
+    if manifest["run"]["status"] == "verified":
+        return manifest
+    units = graph["units"]
+    attempted_here = set()
+    while True:
+        graph = _graph(manifest)
+        run = manifest["run"]
+        state = graph["state"]
+        states = state.setdefault("units", {})
+        for node in units:
+            states.setdefault(node["unit_id"], {"status": "pending", "attempt_ids": []})
+        if abandon:
+            state["abandoned"] = True
+        issued = sum(len(record["attempt_ids"]) for record in states.values())
+        now = clock()
+        remaining = run["attempt_budget"]["verification"] - issued
+        expired = now >= state.get("deadline", float("inf"))
+        batch = []
+        authorization_blocked = False
+        budget_blocked = False
+        busy = set()
+        for node in units:
+            unit_id = node["unit_id"]
+            if states[unit_id]["status"] in {"claimed", "unresolved"}:
+                unit = _by_id(manifest, "execution_units")[unit_id]
+                busy.update(_resources(unit, _by_id(manifest, "systems")[unit["system_id"]]))
+        for node in () if state.get("abandoned") else units:
+            unit_id = node["unit_id"]
+            record = states[unit_id]
+            if record["status"] == "claimed":
+                _handoff(manifest, graph, unit_id, "unresolved")
+            if unit_id in attempted_here or record["status"] not in {"pending", "retryable"}:
+                continue
+            if any(states[edge["predecessor"]]["status"] != "passed"
+                   for edge in graph["edges"] if edge["successor"] == unit_id):
+                continue
+            if expired or remaining <= 0 or len(record["attempt_ids"]) >= node["attempt_limit"]:
+                budget_blocked = True
+                continue
+            unit = _by_id(manifest, "execution_units")[unit_id]
+            system = _by_id(manifest, "systems")[unit["system_id"]]
+            if not _authorized(manifest, unit, node, system, now):
+                authorization_blocked = True
+                _handoff(manifest, graph, unit_id, "authorization-required")
+                continue
+            resources = _resources(unit, system)
+            if busy & resources:
+                continue
+            busy.update(resources)
+            attempt_id = f"attempt-{uuid.uuid4()}"
+            state.setdefault("deadline", now + run["attempt_budget"]["wall_clock_seconds"])
+            request = _scope(manifest, graph, node, attempt_id, run["revision"] + 1)
+            record["status"] = "claimed"
+            record["attempt_ids"].append(attempt_id)
+            manifest["attempts"].append({
+                "id": attempt_id, "execution_unit_id": unit_id,
+                "journey_id": graph["journey_id"], "system_id": system["id"],
+                "operation_id": f"{run['id']}:{graph['journey_id']}:{unit_id}",
+                "manifest_revision_consumed": request["manifest_revision_consumed"],
+            })
+            batch.append((node, request))
+            attempted_here.add(unit_id)
+            remaining -= 1
+            if len(batch) >= graph["max_parallel"]:
+                break
+        if not batch:
+            blocked = {}
+            for edge in graph["edges"]:
+                if states[edge["predecessor"]]["status"] != "passed":
+                    blocked.setdefault(edge["successor"], []).append(edge["predecessor"])
+            state["blocked_by"] = blocked
+            if state.get("abandoned") or all(record["status"] == "passed" for record in states.values()):
+                manifest, outcome = _cleanup(path, manifest, graph, dispatch, clock)
+                graph = _graph(manifest)
+                run = manifest["run"]
+                if graph["state"].get("abandoned") and outcome == "verified":
+                    outcome = "blocked"
+            elif authorization_blocked:
+                outcome = "needs-authorization"
+            elif budget_blocked:
+                outcome = "blocked"
+            else:
+                outcome = "handoff-required"
+            run["status"] = outcome
+            _by_id(manifest, "journeys")[graph["journey_id"]]["status"] = outcome
+            return _revision_save(path, manifest)
+        run["status"] = "verifying"
+        manifest = _revision_save(path, manifest)
+        if len(batch) == 1:
+            results = [_dispatch(dispatch, batch[0][1])]
+        else:
+            with ThreadPoolExecutor(max_workers=len(batch)) as pool:
+                results = list(pool.map(lambda item: _dispatch(dispatch, item[1]), batch))
+        for (node, request), result in zip(batch, results, strict=True):
+            manifest = protocol.load_manifest(path)
+            graph = _graph(manifest)
+            current_node = next((item for item in graph["units"] if item["unit_id"] == request["unit_id"]), None)
+            current_state = graph["state"].get("units", {}).get(request["unit_id"], {})
+            if (current_node != node or current_state.get("status") != "claimed"
+                    or current_state.get("attempt_ids", [])[-1:] != [request["attempt_id"]]):
+                raise protocol.ProtocolError("composition claim changed during dispatch")
+            if _scope(manifest, graph, node, request["attempt_id"], request["manifest_revision_consumed"]) != request:
+                result = None
+            _finish_unit(manifest, graph, node, request, result)
+            manifest = _revision_save(path, manifest)
+
+
+def _command_dispatcher(config_path):
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    if not isinstance(config, dict):
+        raise ValueError("adapter configuration must be an object")
+    for key, entry in config.items():
+        if (not isinstance(entry, dict) or set(entry) != {"surface", "command", "timeout_seconds"}
+                or entry["surface"] not in protocol.SURFACES
+                or not isinstance(entry["command"], list) or not entry["command"]
+                or not all(isinstance(arg, str) and arg for arg in entry["command"])
+                or type(entry["timeout_seconds"]) not in (int, float)
+                or not math.isfinite(entry["timeout_seconds"]) or entry["timeout_seconds"] <= 0):
+            raise ValueError(f"invalid adapter configuration for {key}")
+
+    def dispatch(request):
+        key = request.get("action_id", request["unit_id"])
+        entry = config.get(key)
+        if entry is None or entry["surface"] != request["surface"]:
+            return None
+        timeout = entry["timeout_seconds"]
+        if "deadline" in request:
+            timeout = min(timeout, request["deadline"] - time.time())
+            if timeout <= 0:
+                return None
+        try:
+            completed = subprocess.run(
+                entry["command"], input=json.dumps(request), text=True, capture_output=True,
+                cwd=config_path.parent, timeout=timeout, check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return {
+                **{key: request[key] for key in RESULT_BINDING},
+                "outcome": "timeout", "observation": "selected adapter exceeded its deadline",
+            }
+        if completed.returncode:
+            return None
+        return json.loads(completed.stdout)
+
+    return dispatch
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("manifest", type=Path, help="saved Protocol 2 manifest")
+    parser.add_argument("--adapters", type=Path, required=True, help="trusted local selected-check adapter config")
+    parser.add_argument("--abandon", action="store_true", help="stop dispatch and perform authorized cleanup")
+    args = parser.parse_args(argv)
+    try:
+        result = run_composition(args.manifest, _command_dispatcher(args.adapters.resolve()), abandon=args.abandon)
+    except (OSError, ValueError, protocol.ProtocolError) as error:
+        print(str(error), file=sys.stderr)
+        return 2
+    print(json.dumps(result, sort_keys=True))
+    return 0 if result["run"]["status"] == "verified" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

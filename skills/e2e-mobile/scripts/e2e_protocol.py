@@ -655,6 +655,10 @@ def save_manifest(
             errors.extend(validate_run_policy(candidate, resolved_registry))
         elif not errors and policy_validator is not None:
             errors.extend(policy_validator(candidate))
+        if not errors and existing is not None and resolved_registry is not None:
+            status, support = resolved_registry.resolve("e2e.composition", "1.0")
+            if status == "supported" and support.owner == "e2e-testing":
+                errors.extend(_load_sibling("composition_policy").validate_composition_update(existing, candidate))
         if errors:
             raise ProtocolError("invalid input: " + "; ".join(errors))
         _atomic_write(manifest_path, candidate)

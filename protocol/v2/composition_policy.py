@@ -1,9 +1,116 @@
 """Topology validation for the orchestrator's registered composition extension."""
 
 from collections import deque
+from math import isfinite
 
 
 NAMESPACE = "e2e.composition"
+
+
+def _state_errors(manifest, graph, units, execution_units):
+    state = graph["state"]
+    if set(state) - {"deadline", "units", "cleanup", "abandoned", "blocked_by"}:
+        return ["unknown state field"]
+    blocked = state.get("blocked_by", {})
+    if not isinstance(blocked, dict) or any(
+        unit_id not in units or not isinstance(parents, list)
+        or any(not isinstance(parent, str) or parent not in units for parent in parents)
+        for unit_id, parents in blocked.items()
+    ):
+        return ["invalid blocked dependencies"]
+    if "abandoned" in state and type(state["abandoned"]) is not bool:
+        return ["invalid abandonment"]
+    deadline = state.get("deadline")
+    if "deadline" in state and (type(deadline) not in (int, float) or not isfinite(deadline)):
+        return ["invalid deadline"]
+    records, cleanup = state.get("units", {}), state.get("cleanup", {})
+    if not isinstance(records, dict) or not isinstance(cleanup, dict) or set(records) - units.keys():
+        return ["invalid state records"]
+    attempts = {attempt["id"]: attempt for attempt in manifest["attempts"]}
+    evidence = {item["id"]: item for item in manifest["evidence"]}
+    errors = []
+    for unit_id, record in records.items():
+        if not isinstance(record, dict) or set(record) - {"status", "attempt_ids", "outputs", "evidence_id"}:
+            errors.append(f"invalid state for {unit_id}")
+            continue
+        status, ids = record.get("status"), record.get("attempt_ids")
+        if (status not in ("pending", "claimed", "passed", "retryable", "failed", "unresolved")
+                or not isinstance(ids, list) or not all(isinstance(key, str) for key in ids)
+                or len(set(ids)) != len(ids) or len(ids) > units[unit_id]["attempt_limit"]
+                or bool(ids) == (status == "pending") or (ids and deadline is None)):
+            errors.append(f"invalid attempt state for {unit_id}")
+            continue
+        expected = {
+            "execution_unit_id": unit_id, "journey_id": graph["journey_id"],
+            "system_id": execution_units[unit_id]["system_id"],
+            "operation_id": f"{manifest['run']['id']}:{graph['journey_id']}:{unit_id}",
+        }
+        if any(any(attempts.get(key, {}).get(field) != value for field, value in expected.items()) for key in ids):
+            errors.append(f"unbound attempt for {unit_id}")
+        if status in ("pending", "claimed"):
+            continue
+        identity = record.get("evidence_id")
+        item = evidence.get(identity, {}) if isinstance(identity, str) else {}
+        if any(item.get(field) != value for field, value in {
+            "run_id": manifest["run"]["id"], "journey_id": graph["journey_id"], "unit_id": unit_id,
+            "system_id": expected["system_id"], "check_ids": units[unit_id]["check_ids"],
+            "attempt_id": ids[-1], "outcome": status, "phase": "verify",
+            "manifest_revision_consumed": attempts.get(ids[-1], {}).get("manifest_revision_consumed"),
+            "outputs": record.get("outputs"),
+        }.items()):
+            errors.append(f"unbound result for {unit_id}")
+    expected_actions = {action_id for unit in units.values() for action_id in unit["cleanup_refs"]}
+    for action_id, outcome in cleanup.items():
+        if action_id not in expected_actions or outcome not in ("claimed", "passed", "unresolved"):
+            errors.append(f"invalid cleanup state for {action_id}")
+        if outcome == "passed" and not any(
+            item.get("action_id") == action_id and item.get("phase") == "cleanup"
+            and item.get("outcome") == "passed" and item.get("run_id") == manifest["run"]["id"]
+            and item.get("journey_id") == graph["journey_id"]
+            and attempts.get(item.get("attempt_id"), {}).get("action_id") == action_id
+            for item in evidence.values()
+        ):
+            errors.append(f"unbound cleanup result for {action_id}")
+    return errors
+
+
+def validate_composition_update(existing: dict, candidate: dict) -> list[str]:
+    """Keep reserved operations and their terminal evidence across revisions."""
+    old = next((item for item in existing["extensions"] if item["namespace"] == NAMESPACE), None)
+    if old is None or not old["data"]["state"].get("deadline"):
+        return []
+    new = next((item for item in candidate["extensions"] if item["namespace"] == NAMESPACE), None)
+    if new is None or any(new.get(key) != old.get(key) for key in ("id", "owner", "version")):
+        return ["composition cannot be removed or replaced after dispatch"]
+    before, after = old["data"], new["data"]
+    if {key: value for key, value in before.items() if key != "state"} != {
+        key: value for key, value in after.items() if key != "state"
+    }:
+        return ["composition topology cannot change after dispatch"]
+    old_state, new_state = before["state"], after["state"]
+    if old_state["deadline"] != new_state.get("deadline"):
+        return ["composition deadline cannot change after dispatch"]
+    if old_state.get("abandoned") and not new_state.get("abandoned"):
+        return ["composition abandonment cannot be undone"]
+    for unit_id, record in old_state["units"].items():
+        updated = new_state.get("units", {}).get(unit_id, {})
+        attempts = record["attempt_ids"]
+        if updated.get("attempt_ids", [])[:len(attempts)] != attempts:
+            return ["composition attempts cannot be removed"]
+        previous, status = record["status"], updated.get("status")
+        allowed = {
+            "pending": {"pending", "claimed"}, "retryable": {"retryable", "claimed"},
+            "claimed": {"claimed", "passed", "unresolved", "failed", "retryable"},
+        }.get(previous, {previous})
+        if status not in allowed:
+            return ["composition cannot reset an existing claim"]
+        if previous in {"passed", "unresolved", "failed"} and updated != record:
+            return ["composition terminal result cannot change"]
+    for action_id, status in old_state.get("cleanup", {}).items():
+        allowed = {"claimed", "passed", "unresolved"} if status == "claimed" else {status}
+        if new_state.get("cleanup", {}).get(action_id) not in allowed:
+            return ["composition cleanup cannot be reset"]
+    return []
 
 
 def validate_composition_policy(manifest: dict) -> list[str]:
@@ -90,4 +197,6 @@ def validate_composition_policy(manifest: dict) -> list[str]:
                 ready.append(successor)
     if visited != len(units):
         errors.append("dependency cycle")
+    if not errors:
+        errors.extend(_state_errors(manifest, graph, units, execution_units))
     return [f"composition: {error}" for error in errors]
