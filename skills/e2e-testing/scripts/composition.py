@@ -107,6 +107,33 @@ def _scope_digest(manifest, node, unit, system):
     return hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest()
 
 
+def _ancestor_scope_changed(manifest, graph, consumer_id):
+    units = _by_id(manifest, "execution_units")
+    systems = _by_id(manifest, "systems")
+    attempts = _by_id(manifest, "attempts")
+    records = graph["state"]["units"]
+    nodes = {node["unit_id"]: node for node in graph["units"]}
+    predecessors = {unit_id: [] for unit_id in nodes}
+    for edge in graph["edges"]:
+        predecessors[edge["successor"]].append(edge["predecessor"])
+    remaining = list(predecessors[consumer_id])
+    seen = set()
+    while remaining:
+        unit_id = remaining.pop()
+        if unit_id in seen:
+            continue
+        seen.add(unit_id)
+        state = records.get(unit_id, {})
+        if state.get("status") != "passed":
+            return True
+        unit = units[unit_id]
+        claim = attempts[state["attempt_ids"][-1]]
+        if claim.get("scope_digest") != _scope_digest(manifest, nodes[unit_id], unit, systems[unit["system_id"]]):
+            return True
+        remaining.extend(predecessors[unit_id])
+    return False
+
+
 def _scope(manifest, graph, node, attempt_id, revision):
     unit = _by_id(manifest, "execution_units")[node["unit_id"]]
     system = _by_id(manifest, "systems")[unit["system_id"]]
@@ -425,7 +452,10 @@ def _run(path, dispatch, clock, abandon):
                 })
                 manifest = _revision_save(path, manifest)
                 continue
-            stale = _scope(manifest, graph, node, request["attempt_id"], request["manifest_revision_consumed"]) != request
+            stale = (
+                _ancestor_scope_changed(manifest, graph, request["unit_id"])
+                or _scope(manifest, graph, node, request["attempt_id"], request["manifest_revision_consumed"]) != request
+            )
             _finish_unit(manifest, graph, node, request, result, stale)
             manifest = _revision_save(path, manifest)
 

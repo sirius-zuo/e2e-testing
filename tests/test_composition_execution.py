@@ -325,6 +325,26 @@ class CompositionExecutionTests(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertEqual(result["run"]["status"], "handoff-required")
 
+    def test_inflight_lookup_cannot_pass_after_checkout_target_changes(self):
+        save_manifest(self.path, executable_manifest(), None)
+        calls = []
+
+        def dispatch(request):
+            calls.append(request["unit_id"])
+            if request["unit_id"] == "unit-checkout":
+                return receipt(request, outputs={"order_id": "order-42"})
+            changed = load_manifest(self.path)
+            changed["systems"][0]["target"]["endpoint_refs"] = ["replacement-endpoint"]
+            save_manifest(self.path, changed, changed["run"]["revision"])
+            return receipt(request)
+
+        result = self.execute(dispatch, explicit_cleanup=True)
+        self.assertEqual(calls, ["unit-checkout", "unit-lookup"])
+        self.assertEqual(result["execution_units"][0]["status"], "verified")
+        self.assertNotEqual(result["execution_units"][1].get("status"), "verified")
+        self.assertEqual(result["evidence"][-1]["reported_outcome"], "passed")
+        self.assertEqual(result["evidence"][-1]["outcome"], "unresolved")
+
     def test_mutation_requires_declared_namespace_and_capability(self):
         manifest = executable_manifest()
         manifest["systems"][0]["target"]["mutation_policy"] = {"namespace_ref": None, "allowed_classes": []}
