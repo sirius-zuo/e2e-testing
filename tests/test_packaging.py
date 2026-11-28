@@ -14,7 +14,7 @@ TARGETS = [
     ROOT / "skills/e2e-desktop",
 ]
 EXPECTED_NAMESPACES = {
-    "e2e-testing": {"e2e.web", "e2e.service", "e2e.mobile", "e2e.desktop"},
+    "e2e-testing": {"e2e.web", "e2e.service", "e2e.mobile", "e2e.desktop", "e2e.composition"},
     "e2e-web": {"e2e.web"},
     "e2e-service": {"e2e.service"},
     "e2e-mobile": {"e2e.mobile"},

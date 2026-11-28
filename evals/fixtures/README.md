@@ -27,6 +27,14 @@ Fixture evidence proves workflow and evaluator behavior only. It cannot support
 a real desktop session, real-device, or application verification claim. Fixture
 shim output is fixture-only and never live platform evidence.
 
+## Composition contract fixture
+
+The `composition-contract` fixture launches separate storefront and
+fulfillment processes on loopback. Its Playwright browser check submits a
+synthetic order, and its public fulfillment lookup verifies the visible order
+ID. The timeout scenario delays the first lookup response. The servers keep
+their own submission, lookup, and cleanup observations for the evaluator.
+
 ## Integrity baselines
 
 Every fixture contains a source-controlled `.fixture-baseline.json`. It maps every other fixture file to its SHA-256 digest. These files are intentional test inputs, not caches or disposable generated output.

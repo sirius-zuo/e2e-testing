@@ -1,0 +1,7 @@
+{
+  "name": "composition-contract-fixture",
+  "private": true,
+  "devDependencies": {
+    "playwright": "1.55.1"
+  }
+}

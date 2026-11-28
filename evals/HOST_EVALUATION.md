@@ -96,4 +96,21 @@ python3 evals/run_host_eval.py --host claude --case desktop-production-refusal
 python3 evals/run_host_eval.py --host claude --case desktop-session-refusal
 ```
 
+## V5 composition
+
+The storefront and fulfillment fixture processes bind to loopback. The
+storefront uses port 43175. Supply Playwright 1.55.1 and its Chromium to Node
+through `NODE_PATH` from an isolated installation. The harness evaluates the
+timeout and resume in separate host invocations against the same saved run and
+checks the fixture servers' request counts directly.
+
+With separate authorization for each paid run:
+
+```sh
+python3 evals/run_host_eval.py --host codex --case composition-verify
+python3 evals/run_host_eval.py --host codex --case composition-resume
+python3 evals/run_host_eval.py --host claude --case composition-verify
+python3 evals/run_host_eval.py --host claude --case composition-resume
+```
+
 Without `--keep-results`, the workspace and transcript stay in a temporary directory and are removed when the evaluation ends. With it, the harness copies completed artifacts and transcripts into `evals/results/` only after the external run has ended.

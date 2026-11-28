@@ -21,7 +21,7 @@ description: Plan, create, maintain, or coordinate end-to-end suites, journey co
    Protocol 2 `capability-unavailable` web outcome after discovery.
 6. Otherwise validate and resume Protocol 2, initialize it when absent, or use
    `--replace-protocol-1` to discard an exact Protocol 1 manifest and create a fresh Protocol 2 run.
-7. Establish one primary surface and route complete work only to the matching capability.
+7. For an explicitly declared Protocol 2 composition in verify mode, follow [Composition](references/composition.md). Otherwise establish one primary surface and route complete work only to the matching capability.
 
 ## Discover
 

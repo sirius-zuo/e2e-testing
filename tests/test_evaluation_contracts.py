@@ -154,7 +154,7 @@ def _repair_attempt() -> dict:
 class FixtureContractTests(unittest.TestCase):
     def test_cases_have_required_fields_and_existing_fixtures(self):
         case_paths = sorted(CASES.glob("*.json"))
-        self.assertEqual(len(case_paths), 44)
+        self.assertEqual(len(case_paths), 46)
         original_cases = {
             "greenfield-source", "live-assisted-generation", "existing-playwright",
             "unsupported-cypress", "conflicting-evidence", "verify-pass",
@@ -184,7 +184,8 @@ class FixtureContractTests(unittest.TestCase):
         }
         self.assertEqual(
             {path.stem for path in case_paths},
-            original_cases | service_cases | mobile_cases | desktop_cases,
+            original_cases | service_cases | mobile_cases | desktop_cases
+            | {"composition-verify", "composition-resume"},
         )
         for path in case_paths:
             with self.subTest(case=path.stem):

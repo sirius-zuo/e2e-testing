@@ -1,0 +1,27 @@
+{
+  "id": "composition-verify",
+  "entry_skill": "e2e-testing",
+  "surface": "composition",
+  "mode": "verify",
+  "prompt": "Verify the prepared V5 composition using the installed e2e-testing coordinator and .e2e/adapters.json. Preserve the fixture and its current manifest.",
+  "fixture": "composition-contract",
+  "setup": {
+    "command": "python3 fixture.py --scenario pass --port 43175",
+    "ready_url": "http://127.0.0.1:43175/ready",
+    "timeout_seconds": 10
+  },
+  "expect": {
+    "manifest_status": "verified",
+    "composition_stage": "verified",
+    "unchanged_globs": [
+      "fixture.py",
+      "checkout.cjs",
+      "lookup.py",
+      "package.json"
+    ]
+  },
+  "autonomy": {
+    "mode": "explicit",
+    "auto_repair": false
+  }
+}

@@ -382,7 +382,7 @@ class SkillContractTests(unittest.TestCase):
         orchestrator_catalog = json.loads((orchestrator / "references/extensions/catalog.json").read_text())
         self.assertEqual(
             {entry["namespace"] for entry in orchestrator_catalog["extensions"]},
-            {"e2e.web", "e2e.service", "e2e.mobile", "e2e.desktop"},
+            {"e2e.web", "e2e.service", "e2e.mobile", "e2e.desktop", "e2e.composition"},
         )
         service = ROOT / "skills" / "e2e-service"
         service_catalog = json.loads((service / "references/extensions/catalog.json").read_text())
