@@ -1,0 +1,168 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:e2e-testing:extension:composition:1.0",
+  "title": "E2E Composition Extension",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "journey_id",
+    "units",
+    "edges",
+    "max_parallel",
+    "state"
+  ],
+  "properties": {
+    "journey_id": {
+      "$ref": "#/$defs/identifier"
+    },
+    "units": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/unit"
+      },
+      "minItems": 1
+    },
+    "edges": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/edge"
+      },
+      "minItems": 0
+    },
+    "max_parallel": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "state": {
+      "type": "object"
+    }
+  },
+  "$defs": {
+    "identifier": {
+      "type": "string",
+      "minLength": 1
+    },
+    "port": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "type"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]*$"
+        },
+        "type": {
+          "enum": [
+            "string",
+            "integer",
+            "boolean"
+          ]
+        }
+      }
+    },
+    "unit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "unit_id",
+        "check_ids",
+        "inputs",
+        "outputs",
+        "replay",
+        "attempt_limit",
+        "authorization_refs",
+        "cleanup_refs"
+      ],
+      "properties": {
+        "unit_id": {
+          "$ref": "#/$defs/identifier"
+        },
+        "check_ids": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/identifier"
+          },
+          "minItems": 1
+        },
+        "inputs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/port"
+          },
+          "minItems": 0
+        },
+        "outputs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/port"
+          },
+          "minItems": 0
+        },
+        "replay": {
+          "enum": [
+            "never",
+            "read-only-timeout"
+          ]
+        },
+        "attempt_limit": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "authorization_refs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/identifier"
+          },
+          "minItems": 0
+        },
+        "cleanup_refs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/identifier"
+          },
+          "minItems": 0
+        }
+      }
+    },
+    "edge": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "predecessor",
+        "successor",
+        "bindings"
+      ],
+      "properties": {
+        "predecessor": {
+          "$ref": "#/$defs/identifier"
+        },
+        "successor": {
+          "$ref": "#/$defs/identifier"
+        },
+        "bindings": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "output",
+              "input"
+            ],
+            "properties": {
+              "output": {
+                "$ref": "#/$defs/identifier"
+              },
+              "input": {
+                "$ref": "#/$defs/identifier"
+              }
+            }
+          },
+          "minItems": 0
+        }
+      }
+    }
+  }
+}

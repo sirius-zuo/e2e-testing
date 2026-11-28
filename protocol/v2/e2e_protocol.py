@@ -22,11 +22,11 @@ else:
     import fcntl
 
 
-def _load_catalog_module():
+def _load_sibling(name: str):
     if __package__:
-        return importlib.import_module(".extension_catalog", __package__)
-    helper_path = Path(__file__).resolve().with_name("extension_catalog.py")
-    module_name = f"{__name__}_extension_catalog"
+        return importlib.import_module(f".{name}", __package__)
+    helper_path = Path(__file__).resolve().with_name(f"{name}.py")
+    module_name = f"{__name__}_{name}"
     spec = importlib.util.spec_from_file_location(module_name, helper_path)
     if spec is None or spec.loader is None:
         raise ImportError(f"cannot load extension catalog helper: {helper_path.name}")
@@ -36,7 +36,7 @@ def _load_catalog_module():
     return module
 
 
-_CATALOG_MODULE = _load_catalog_module()
+_CATALOG_MODULE = _load_sibling("extension_catalog")
 ExtensionCatalogError = _CATALOG_MODULE.ExtensionCatalogError
 ExtensionRegistry = _CATALOG_MODULE.ExtensionRegistry
 ExtensionSupport = _CATALOG_MODULE.ExtensionSupport
@@ -535,6 +535,21 @@ def load_manifest(path: str | Path) -> dict[str, Any]:
     return value
 
 
+def validate_run_policy(data: dict[str, Any], registry: Any = _AUTO_REGISTRY) -> list[str]:
+    """Select the declared topology policy after core and typed validation."""
+    compositions = [
+        item for item in data["extensions"] if item["namespace"] == "e2e.composition"
+    ]
+    if not compositions:
+        return validate_v2_policy(data)
+    resolved = _resolve_registry(registry)
+    for extension in compositions:
+        status, support = resolved.resolve("e2e.composition", extension["version"]) if resolved else (None, None)
+        if status != "supported" or support.owner != "e2e-testing":
+            return ["composition extension is unavailable or incompatible"]
+    return _load_sibling("composition_policy").validate_composition_policy(data)
+
+
 def _revision(data: dict[str, Any] | None) -> int | None:
     if data is None or not isinstance(data.get("run"), dict):
         return None
@@ -636,7 +651,9 @@ def save_manifest(
         candidate["run"]["revision"] = 1 if existing is None else actual + 1
         candidate["run"]["updated_at"] = timestamp or _utc_now()
         errors = validate_manifest(candidate, resolved_registry)
-        if policy_validator is not None:
+        if not errors and policy_validator is validate_v2_policy:
+            errors.extend(validate_run_policy(candidate, resolved_registry))
+        elif not errors and policy_validator is not None:
             errors.extend(policy_validator(candidate))
         if errors:
             raise ProtocolError("invalid input: " + "; ".join(errors))
@@ -746,7 +763,9 @@ def main(argv: list[str] | None = None) -> int:
             )
         elif args.command == "validate":
             manifest = load_manifest(args.manifest)
-            errors = validate_manifest(manifest) + validate_v2_policy(manifest)
+            errors = validate_manifest(manifest)
+            if not errors:
+                errors.extend(validate_run_policy(manifest))
             result = {"errors": errors}
             print(json.dumps(result))
             return 2 if errors else 0
