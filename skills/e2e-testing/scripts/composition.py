@@ -191,13 +191,15 @@ def _handoff(manifest, graph, unit_id, reason):
         })
 
 
-def _outcome(request, result, node):
+def _outcome(request, result, node, accepted_outage):
     if not isinstance(result, dict) or any(result.get(key) != request[key] for key in RESULT_BINDING):
         return "unresolved", {}, "result binding mismatch"
     observation = result.get("observation")
     if not isinstance(observation, str) or not observation.strip():
         return "unresolved", {}, "missing observation"
     if result.get("outcome") == "timeout" and node["replay"] == "read-only-timeout":
+        return "retryable", {}, observation
+    if result.get("outcome") == "unavailable" and accepted_outage:
         return "retryable", {}, observation
     if result.get("outcome") != "passed":
         return ("unresolved" if node["replay"] == "never" else "failed"), {}, observation
@@ -218,10 +220,15 @@ def _dispatch(dispatch, request):
         return None
 
 
-def _finish_unit(manifest, graph, node, request, result, stale=False):
+def _finish_unit(manifest, graph, node, request, result, stale=False, accept_lookup=None):
+    public_lookup = None
+    if not stale and accept_lookup is not None and isinstance(result, dict):
+        public_lookup = accept_lookup(request, result)
+        if public_lookup is None:
+            result = {**result, "outcome": "failed", "observation": "profile lookup evidence did not match its phase"}
     status, outputs, observation = (
         ("unresolved", {}, "selected scope changed during dispatch")
-        if stale else _outcome(request, result, node)
+        if stale else _outcome(request, result, node, public_lookup is not None and public_lookup["status"] == 503)
     )
     state = graph["state"]["units"][node["unit_id"]]
     identity = f"evidence-{request['attempt_id']}"
@@ -233,6 +240,7 @@ def _finish_unit(manifest, graph, node, request, result, stale=False):
         "surface": request["surface"], "phase": "verify", "outcome": status,
         "observation": observation, "outputs": outputs,
         "reconciled_revision": manifest["run"]["revision"],
+        **({"public_lookup": public_lookup} if public_lookup is not None else {}),
     })
     state.update(status=status, outputs=outputs, evidence_id=identity)
     if status == "passed":
@@ -243,12 +251,38 @@ def _finish_unit(manifest, graph, node, request, result, stale=False):
         _handoff(manifest, graph, node["unit_id"], status)
 
 
-def run_composition(path, dispatch, *, clock=None, abandon=False) -> dict:
+def run_composition(path, dispatch, *, clock=None, abandon=False, _profile_step=None, _accept_lookup=None) -> dict:
     """Run one invocation, stopping retries at the next resume boundary."""
     path = Path(path)
     clock = clock or time.time
     with protocol._manifest_lock(path.with_name(path.name + ".composition")):
-        return _run(path, dispatch, clock, abandon)
+        return _run(path, dispatch, clock, abandon, _profile_step, _accept_lookup)
+
+
+def _profile_selection(manifest, step, abandon):
+    extensions = [entry["data"] for entry in manifest["extensions"] if entry["namespace"] == "e2e.resilience"]
+    if not extensions and step is None:
+        return None
+    if len(extensions) != 1 or step is None:
+        raise protocol.ProtocolError("resilience run requires the resilience coordinator")
+    profile = extensions[0]
+    evidence = _by_id(manifest, "evidence")
+    phases = [evidence[ref]["resilience_phase"] for ref in profile["state"]["events"]]
+    prior = phases[-1] if phases else None
+    expected = {
+        "checkout": "baseline", "outage": "active",
+        "recovery": "rollback-verified", "cleanup": "recovered",
+    }
+    if step == "abort":
+        if not abandon or ("activation-claimed" in phases and "rollback-verified" not in phases):
+            raise protocol.ProtocolError("resilience abort requires rollback before composition cleanup")
+    elif abandon or step not in expected or prior != expected[step]:
+        raise protocol.ProtocolError("resilience dispatch is outside its durable phase")
+    if step == "checkout":
+        return {profile["checkout_unit_id"]}
+    if step in {"outage", "recovery"}:
+        return {profile["lookup_unit_id"]}
+    return set()
 
 
 def _cleanup(path, manifest, graph, dispatch, clock):
@@ -319,9 +353,10 @@ def _cleanup(path, manifest, graph, dispatch, clock):
     return manifest, "verified"
 
 
-def _run(path, dispatch, clock, abandon):
+def _run(path, dispatch, clock, abandon, profile_step, accept_lookup):
     manifest = protocol.load_manifest(path)
     graph = _graph(manifest)
+    selected = _profile_selection(manifest, profile_step, abandon)
     if manifest["run"]["mode"] != "verify":
         raise protocol.ProtocolError("composition requires verify mode")
     units = graph["units"]
@@ -364,6 +399,8 @@ def _run(path, dispatch, clock, abandon):
         for node in () if state.get("abandoned") else units:
             unit_id = node["unit_id"]
             record = states[unit_id]
+            if selected is not None and unit_id not in selected:
+                continue
             if record["status"] == "claimed":
                 _handoff(manifest, graph, unit_id, "unresolved")
             if unit_id in attempted_here or record["status"] not in {"pending", "retryable"}:
@@ -414,7 +451,9 @@ def _run(path, dispatch, clock, abandon):
                 if states[edge["predecessor"]]["status"] != "passed":
                     blocked.setdefault(edge["successor"], []).append(edge["predecessor"])
             state["blocked_by"] = blocked
-            if state.get("abandoned") or all(record["status"] == "passed" for record in states.values()):
+            if state.get("abandoned") or (
+                profile_step in (None, "cleanup") and all(record["status"] == "passed" for record in states.values())
+            ):
                 manifest, outcome = _cleanup(path, manifest, graph, dispatch, clock)
                 graph = _graph(manifest)
                 run = manifest["run"]
@@ -456,7 +495,7 @@ def _run(path, dispatch, clock, abandon):
                 _ancestor_scope_changed(manifest, graph, request["unit_id"])
                 or _scope(manifest, graph, node, request["attempt_id"], request["manifest_revision_consumed"]) != request
             )
-            _finish_unit(manifest, graph, node, request, result, stale)
+            _finish_unit(manifest, graph, node, request, result, stale, accept_lookup)
             manifest = _revision_save(path, manifest)
 
 

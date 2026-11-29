@@ -140,6 +140,9 @@
         "events"
       ],
       "properties": {
+        "terminal_intent": {
+          "enum": ["abort", "fail"]
+        },
         "status": {
           "enum": [
             "pending",

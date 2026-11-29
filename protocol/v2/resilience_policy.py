@@ -151,4 +151,7 @@ def validate_resilience_update(existing, candidate):
         return ["resilience: profile scope and phase evidence are immutable once started"]
     if before_state["status"] in {"verified", "aborted", "failed"} and after_state != before_state:
         return ["resilience: terminal profile cannot be rearmed"]
+    if (before_state.get("terminal_intent") is not None
+            and after_state.get("terminal_intent") != before_state["terminal_intent"]):
+        return ["resilience: terminal intent cannot be cleared or changed"]
     return []
