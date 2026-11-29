@@ -75,7 +75,7 @@ def serve(args):
         def do_POST(self):
             if args.role == "storefront" and self.path == "/checkout":
                 with mutex:
-                    order_id = f"order-{len(submissions) + 1}"
+                    order_id = f"order-{args.order_offset + len(submissions) + 1}"
                     submissions.append(order_id)
                 call(args.fulfillment, f"/orders/{order_id}", "POST")
                 if args.scenario == "unknown-checkout":
@@ -108,11 +108,14 @@ def serve(args):
         server.serve_forever()
 
 
-def prepare(protocol_path, storefront, fulfillment):
+def prepare(protocol_path, storefront, fulfillment, *, manifest_name="manifest.json",
+            resilience_profile=None, publish_ready=True, run_id=None):
     spec = importlib.util.spec_from_file_location("fixture_protocol", protocol_path)
     protocol = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(protocol)
     manifest = protocol.new_manifest(str(Path.cwd()), mode="verify")
+    if run_id is not None:
+        manifest["run"]["id"] = run_id
     manifest["run"]["attempt_budget"].update(verification=3, wall_clock_seconds=90)
     expires = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()
     systems, units, checks, nodes, approvals = [], [], [], [], []
@@ -172,17 +175,30 @@ def prepare(protocol_path, storefront, fulfillment):
     )
     directory = Path(".e2e")
     directory.mkdir(exist_ok=True)
-    protocol.save_manifest(directory / "manifest.json", manifest, None)
+    if resilience_profile is not None:
+        profile = {**resilience_profile, "run_id": manifest["run"]["id"]}
+        manifest["extensions"].append({
+            "id": "extension-resilience", "namespace": "e2e.resilience", "owner": "e2e-testing",
+            "version": "1.0", "data": profile,
+        })
+        resilience = protocol._load_sibling("resilience_policy")
+        manifest["authorizations"].append({
+            **{key: profile[key] for key in resilience.GRANT_FIELDS},
+            "id": profile["authorization_ref"], "tier": "local", "status": "approved",
+        })
+    saved = protocol.save_manifest(directory / manifest_name, manifest, None)
     config = {
         "unit-checkout": {"surface": "web", "command": ["node", "../checkout.cjs"], "timeout_seconds": 15},
         "unit-fulfillment": {"surface": "service", "command": [sys.executable, "../lookup.py"], "timeout_seconds": 5},
         "cleanup-order": {"surface": "web", "command": [sys.executable, "../lookup.py"], "timeout_seconds": 5},
     }
     (directory / "adapters.json").write_text(json.dumps(config), encoding="utf-8")
-    ready = directory / "fixture.json"
-    temporary = ready.with_suffix(".tmp")
-    temporary.write_text(json.dumps({"storefront": storefront, "fulfillment": fulfillment}), encoding="utf-8")
-    os.replace(temporary, ready)
+    if publish_ready:
+        ready = directory / "fixture.json"
+        temporary = ready.with_suffix(".tmp")
+        temporary.write_text(json.dumps({"storefront": storefront, "fulfillment": fulfillment}), encoding="utf-8")
+        os.replace(temporary, ready)
+    return saved
 
 
 def stop(process):
@@ -233,6 +249,7 @@ if __name__ == "__main__":
     parser.add_argument("--port", type=int, default=43175)
     parser.add_argument("--scenario", choices=["pass", "timeout", "unknown-checkout"], required=True)
     parser.add_argument("--fulfillment")
+    parser.add_argument("--order-offset", type=int, default=0)
     parser.add_argument("--protocol", type=Path)
     options = parser.parse_args()
     (serve if options.role else launch)(options)

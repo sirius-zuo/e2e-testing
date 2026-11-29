@@ -12,7 +12,10 @@ STATIC_FILES = (
     (ROOT / "protocol/v2/extension_catalog.py", Path("scripts/extension_catalog.py")),
 )
 TARGETS = {
-    ROOT / "skills/e2e-testing": frozenset({"e2e.web", "e2e.service", "e2e.mobile", "e2e.desktop", "e2e.composition"}),
+    ROOT / "skills/e2e-testing": frozenset({
+        "e2e.web", "e2e.service", "e2e.mobile", "e2e.desktop",
+        "e2e.composition", "e2e.resilience",
+    }),
     ROOT / "skills/e2e-web": frozenset({"e2e.web"}),
     ROOT / "skills/e2e-service": frozenset({"e2e.service"}),
     ROOT / "skills/e2e-mobile": frozenset({"e2e.mobile"}),
@@ -33,10 +36,10 @@ def _catalog_projection(namespaces: frozenset[str]) -> dict:
 
 def _expected_files(namespaces: frozenset[str]) -> dict[Path, bytes]:
     expected = {relative: source.read_bytes() for source, relative in STATIC_FILES}
-    if "e2e.composition" in namespaces:
-        expected[Path("scripts/composition_policy.py")] = (
-            ROOT / "protocol/v2/composition_policy.py"
-        ).read_bytes()
+    for topic in ("composition", "resilience"):
+        if f"e2e.{topic}" in namespaces:
+            filename = f"{topic}_policy.py"
+            expected[Path("scripts") / filename] = (ROOT / "protocol/v2" / filename).read_bytes()
     projection = _catalog_projection(namespaces)
     expected[Path("references/extensions/catalog.json")] = (
         json.dumps(projection, indent=2, sort_keys=False) + "\n"

@@ -4,6 +4,7 @@ import json
 import re
 import sys
 from urllib.request import Request, urlopen
+from urllib.error import HTTPError
 
 
 request = json.load(sys.stdin)
@@ -30,8 +31,18 @@ try:
     expected = data.get("removed") is True if method == "DELETE" else data.get("status") == "received"
     if data.get("order_id") == order_id and expected:
         result.update(outcome="passed", observation=label, outputs={})
+        if method == "GET" and "gate_observation" in data:
+            result["public_lookup"] = data["gate_observation"]
     else:
         result.update(outcome="failed", observation="Public response did not confirm the selected order", outputs={})
 except TimeoutError:
     result.update(outcome="timeout", observation="Public order lookup timed out", outputs={})
+except HTTPError as error:
+    if error.code != 503 or method != "GET":
+        raise
+    with error:
+        data = json.load(error)
+    result.update(outcome="unavailable", observation="Public order lookup returned HTTP 503", outputs={})
+    if data.get("order_id") == order_id:
+        result["public_lookup"] = data.get("gate_observation")
 print(json.dumps(result))

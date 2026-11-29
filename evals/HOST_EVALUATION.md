@@ -113,4 +113,19 @@ python3 evals/run_host_eval.py --host claude --case composition-verify
 python3 evals/run_host_eval.py --host claude --case composition-resume
 ```
 
+## V6 resilience profiles
+
+The disposable fixture supplies the exact local gate grant and binds the public
+listener to port 43176. Use the same isolated Playwright setup as for V5. The
+normal case checks one checkout, an HTTP 503, independently verified rollback,
+and recovery of the same order. The abort case uses separate host invocations
+around a fixture interruption. Obtain separate authorization for each paid run.
+
+```sh
+python3 evals/run_host_eval.py --host codex --case resilience-verify
+python3 evals/run_host_eval.py --host codex --case resilience-abort
+python3 evals/run_host_eval.py --host claude --case resilience-verify
+python3 evals/run_host_eval.py --host claude --case resilience-abort
+```
+
 Without `--keep-results`, the workspace and transcript stay in a temporary directory and are removed when the evaluation ends. With it, the harness copies completed artifacts and transcripts into `evals/results/` only after the external run has ended.

@@ -22,6 +22,7 @@ from typing import Any
 
 from evals.composition_contract import check_composition_fixture
 from evals.desktop_contract import check_desktop_contract
+from evals.resilience_contract import check_resilience_fixture
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1895,7 +1896,7 @@ def evaluate(
     if missing:
         return [f"invalid case: missing required field: {field}" for field in missing]
     surface = case.get("surface", "web")
-    if surface != "composition" and surface not in EXECUTION_ENVIRONMENT_FIELDS:
+    if surface not in {"composition", "resilience"} and surface not in EXECUTION_ENVIRONMENT_FIELDS:
         return [f"invalid case: unsupported surface: {surface}"]
     expect, phase_errors = _phase_expectation(case, phase)
     if phase_errors:
@@ -1940,6 +1941,8 @@ def evaluate(
     diagnostics.extend(_check_traceability(manifest, expect))
     if surface == "composition":
         diagnostics.extend(check_composition_fixture(manifest, case, expect))
+    elif surface == "resilience":
+        diagnostics.extend(check_resilience_fixture(manifest, case, expect))
     else:
         diagnostics.extend(_check_status_evidence(manifest, expect, surface))
     if surface == "service":

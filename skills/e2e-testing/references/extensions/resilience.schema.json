@@ -1,0 +1,166 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:e2e-testing:extension:resilience:1.0",
+  "title": "E2E Resilience Profile",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "journey_id",
+    "run_id",
+    "baseline_run_id",
+    "fixture_version",
+    "environment_id",
+    "gate_id",
+    "operation_id",
+    "authorization_ref",
+    "target_ref",
+    "checkout_unit_id",
+    "lookup_unit_id",
+    "system_id",
+    "hypothesis",
+    "capability",
+    "controller_version",
+    "route",
+    "journey_kind",
+    "fault_class",
+    "duration_seconds",
+    "activate_before",
+    "restore_before",
+    "recovery_before",
+    "rollback_policy",
+    "state"
+  ],
+  "properties": {
+    "journey_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "run_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "baseline_run_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "fixture_version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "environment_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "gate_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "operation_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "authorization_ref": {
+      "type": "string",
+      "minLength": 1
+    },
+    "target_ref": {
+      "type": "string",
+      "minLength": 1
+    },
+    "checkout_unit_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "lookup_unit_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "system_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "hypothesis": {
+      "type": "string",
+      "minLength": 1
+    },
+    "capability": {
+      "type": "string",
+      "minLength": 1
+    },
+    "controller_version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "route": {
+      "type": "string",
+      "minLength": 1
+    },
+    "journey_kind": {
+      "enum": [
+        "atomic",
+        "composition"
+      ]
+    },
+    "fault_class": {
+      "enum": [
+        "node",
+        "process",
+        "network",
+        "dependency",
+        "resource-pressure"
+      ]
+    },
+    "duration_seconds": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 30
+    },
+    "activate_before": {
+      "type": "number",
+      "minimum": 0
+    },
+    "restore_before": {
+      "type": "number",
+      "minimum": 0
+    },
+    "recovery_before": {
+      "type": "number",
+      "minimum": 0
+    },
+    "rollback_policy": {
+      "enum": [
+        "restore-and-probe"
+      ]
+    },
+    "state": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "events"
+      ],
+      "properties": {
+        "terminal_intent": {
+          "enum": ["abort", "fail"]
+        },
+        "status": {
+          "enum": [
+            "pending",
+            "running",
+            "blocked",
+            "failed",
+            "aborted",
+            "verified"
+          ]
+        },
+        "events": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    }
+  }
+}
