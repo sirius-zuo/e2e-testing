@@ -178,7 +178,11 @@ def _phase_proof(manifest, profile, evidence, event, seen):
                 and prior["sequence"] < public["sequence"] and prior["at"] <= public["at"] < cutoff
                 and public["at"] <= event["at"]
                 and public.get("gate_status") == public.get("status") == status and public.get("order_id") == order
-                and (outage or public.get("confirmed_order_id") == order)
+                and (outage or (
+                    public.get("confirmed_order_id") == order
+                    and event.get("order_id") == order
+                    and event.get("submissions") == [order]
+                ))
                 and _bound_result(manifest, profile, result, "lookup", {"order_id": order}, outcome, revision)
                 and result.get("public_lookup") == public
                 and result.get("dependency_evidence") == {profile["checkout_unit_id"]: seen["checkout"]["checkout_evidence_id"]})

@@ -60,6 +60,8 @@ def _independent_checks(profile, phases, stage, observations):
 
     outage = phases["outage-observed"]["public_lookup"]
     recovery = phases["recovered"]["public_lookup"]
+    if phases["recovered"].get("submissions") != fault["submissions"]:
+        errors.append("resilience durable submission count contradicts the independent storefront observation")
     if (fault["lookups"] != [outage, recovery] or activation != phases["active"]["controller"]
             or not _fixture_event(profile, outage, "lookup", generation)
             or not _fixture_event(profile, recovery, "lookup", generation)

@@ -180,6 +180,12 @@ class ResilienceCoordinatorTests(unittest.TestCase):
         del health["public_health"]
         self.assertTrue(validate_run_policy(candidate))
 
+    def test_verified_profile_rejects_contradictory_durable_submission_count(self):
+        candidate = copy.deepcopy(self.run_profile())
+        recovered = next(item for item in candidate["evidence"] if item.get("resilience_phase") == "recovered")
+        recovered["submissions"].append(recovered["order_id"])
+        self.assertTrue(validate_run_policy(candidate))
+
     def test_equal_looking_replacement_cannot_attest_rollback(self):
         def interrupted(*_):
             raise SystemExit("interrupted before apply")
@@ -276,11 +282,13 @@ class ResilienceBrowserTests(unittest.TestCase):
             self.assertLess(phases["rollback-verified"]["public_health"]["sequence"], fault["lookups"][-1]["sequence"])
             case = self.evaluation_case(root, setup, "resilience-verify")
             self.assertEqual(evaluate(case, root), [])
-            for change in ("count", "order", "receipt", "probe", "healthy-outage"):
+            for change in ("count", "durable-count", "order", "receipt", "probe", "healthy-outage"):
                 candidate, reported = copy.deepcopy(manifest), copy.deepcopy(observations)
                 evidence = {item["resilience_phase"]: item for item in candidate["evidence"] if "resilience_phase" in item}
                 if change == "count":
                     reported["fault"]["submissions"].append("order-1")
+                elif change == "durable-count":
+                    evidence["recovered"]["submissions"].append("order-1")
                 elif change == "order":
                     reported["fault"]["lookups"][1]["order_id"] = "order-2"
                 elif change == "receipt":
