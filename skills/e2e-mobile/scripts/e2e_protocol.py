@@ -537,17 +537,27 @@ def load_manifest(path: str | Path) -> dict[str, Any]:
 
 def validate_run_policy(data: dict[str, Any], registry: Any = _AUTO_REGISTRY) -> list[str]:
     """Select the declared topology policy after core and typed validation."""
-    compositions = [
-        item for item in data["extensions"] if item["namespace"] == "e2e.composition"
-    ]
-    if not compositions:
-        return validate_v2_policy(data)
     resolved = _resolve_registry(registry)
-    for extension in compositions:
-        status, support = resolved.resolve("e2e.composition", extension["version"]) if resolved else (None, None)
-        if status != "supported" or support.owner != "e2e-testing":
-            return ["composition extension is unavailable or incompatible"]
-    return _load_sibling("composition_policy").validate_composition_policy(data)
+    namespaces = {item["namespace"] for item in data["extensions"]}
+    if "e2e.composition" not in namespaces:
+        errors = validate_v2_policy(data)
+        if errors:
+            return errors
+    for topic in ("composition", "resilience"):
+        namespace = f"e2e.{topic}"
+        if namespace not in namespaces:
+            continue
+        for extension in data["extensions"]:
+            if extension["namespace"] != namespace:
+                continue
+            status, support = resolved.resolve(namespace, extension["version"]) if resolved else (None, None)
+            if status != "supported" or support.owner != "e2e-testing":
+                return [f"{topic} extension is unavailable or incompatible"]
+        validate = getattr(_load_sibling(f"{topic}_policy"), f"validate_{topic}_policy")
+        errors = validate(data)
+        if errors:
+            return errors
+    return []
 
 
 def _revision(data: dict[str, Any] | None) -> int | None:
@@ -656,9 +666,13 @@ def save_manifest(
         elif not errors and policy_validator is not None:
             errors.extend(policy_validator(candidate))
         if not errors and existing is not None and resolved_registry is not None:
-            status, support = resolved_registry.resolve("e2e.composition", "1.0")
-            if status == "supported" and support.owner == "e2e-testing":
-                errors.extend(_load_sibling("composition_policy").validate_composition_update(existing, candidate))
+            for topic in ("composition", "resilience"):
+                namespace = f"e2e.{topic}"
+                status, support = resolved_registry.resolve(namespace, "1.0")
+                if (status == "supported" and support.owner == "e2e-testing"
+                        and any(item["namespace"] == namespace for item in existing["extensions"])):
+                    validate = getattr(_load_sibling(f"{topic}_policy"), f"validate_{topic}_update")
+                    errors.extend(validate(existing, candidate))
         if errors:
             raise ProtocolError("invalid input: " + "; ".join(errors))
         _atomic_write(manifest_path, candidate)

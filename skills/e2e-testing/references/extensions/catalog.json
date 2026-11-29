@@ -60,6 +60,18 @@
           "schema": "composition.schema.json"
         }
       ]
+    },
+    {
+      "namespace": "e2e.resilience",
+      "owner": "e2e-testing",
+      "versions": [
+        {
+          "minimum": "1.0",
+          "maximum": "1.0",
+          "dialect": "draft2020-12-subset-1",
+          "schema": "resilience.schema.json"
+        }
+      ]
     }
   ]
 }
