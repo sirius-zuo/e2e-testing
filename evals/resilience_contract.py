@@ -27,13 +27,15 @@ def _independent_checks(profile, phases, stage, observations):
             or baseline_order == checkout_order
             or baseline["submissions"] != [baseline_order] or baseline["cleanup"] != [baseline_order]
             or len(baseline_lookup) != 1 or baseline_lookup[0].get("order_id") != baseline_order
+            or baseline_lookup[0].get("confirmed_order_id") != baseline_order
             or baseline_lookup[0].get("status") != 200):
         errors.append("resilience baseline is not a separate healthy verified journey")
     if fault.get("environment_id") != profile["environment_id"] or fault["submissions"] != [checkout_order]:
         errors.append("resilience fixture must observe exactly one checkout for the confirmed order")
     gate = fault["gate_events"]
     activations = [item for item in gate if item.get("event") == "activated"]
-    if len(activations) != 1 or not _fixture_event(profile, activations[0], "activated"):
+    generation = baseline_proof.get("controller_generation_id")
+    if len(activations) != 1 or not _fixture_event(profile, activations[0], "activated", generation):
         return errors + ["resilience fixture must observe the one declared activation"]
     activation = activations[0]
     if stage == "interrupted":
@@ -43,8 +45,10 @@ def _independent_checks(profile, phases, stage, observations):
 
     restored = phases["restored"]["controller"]
     health = phases["rollback-verified"]["public_health"]
-    if (not _fixture_event(profile, restored, "restored") or not _fixture_event(profile, health, "health")
+    if (not _fixture_event(profile, restored, "restored", generation)
+            or not _fixture_event(profile, health, "health", generation)
             or restored not in gate or health not in gate or health.get("status") != 200
+            or health.get("backend_ready") is not True
             or not activation["sequence"] < restored["sequence"] < health["sequence"]):
         errors.append("resilience restoration is missing independent same-operation public health evidence")
     if fault["cleanup"] != [checkout_order]:
@@ -57,8 +61,10 @@ def _independent_checks(profile, phases, stage, observations):
     outage = phases["outage-observed"]["public_lookup"]
     recovery = phases["recovered"]["public_lookup"]
     if (fault["lookups"] != [outage, recovery] or activation != phases["active"]["controller"]
-            or not _fixture_event(profile, outage, "lookup") or not _fixture_event(profile, recovery, "lookup")
+            or not _fixture_event(profile, outage, "lookup", generation)
+            or not _fixture_event(profile, recovery, "lookup", generation)
             or outage.get("order_id") != checkout_order or recovery.get("order_id") != checkout_order
+            or recovery.get("confirmed_order_id") != checkout_order
             or outage.get("status") != 503 or recovery.get("status") != 200
             or not activation["sequence"] < outage["sequence"] < restored["sequence"] < health["sequence"] < recovery["sequence"]
             or not activation["at"] <= outage["at"] < activation["lease_until"]):
@@ -66,10 +72,10 @@ def _independent_checks(profile, phases, stage, observations):
     return errors
 
 
-def _fixture_event(profile, item, kind):
+def _fixture_event(profile, item, kind, generation):
     return (item.get("event") == kind and all(item.get(key) == profile[key]
             for key in ("environment_id", "gate_id", "operation_id", "capability", "route"))
-            and item.get("version") == profile["controller_version"]
+            and item.get("version") == profile["controller_version"] and item.get("generation_id") == generation
             and type(item.get("sequence")) is int)
 
 

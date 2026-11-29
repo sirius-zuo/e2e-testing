@@ -97,11 +97,15 @@ class ResiliencePolicyTests(unittest.TestCase):
             with self.subTest(phase=phase), self.assertRaisesRegex(ProtocolError, "resilience"):
                 save_manifest(self.path, candidate, None)
 
-    def test_profile_cannot_be_removed_or_rearmed_after_claim(self):
+    def test_profile_cannot_be_removed_or_rearmed_after_baseline(self):
         manifest = save_manifest(self.path, resilience_manifest(), None)
-        for phase in ("baseline", "checkout", "activation-claimed"):
-            append_event(manifest, phase)
-            manifest = save_manifest(self.path, manifest, manifest["run"]["revision"])
+        append_event(manifest, "baseline")
+        manifest["evidence"][-1].update(
+            baseline_run_id="run-baseline", baseline_order_id="order-baseline",
+            baseline_environment_id="baseline-fixture", fixture_version="1.0",
+            controller_generation_id="generation-test",
+        )
+        manifest = save_manifest(self.path, manifest, manifest["run"]["revision"])
         for change in ("remove", "reset"):
             candidate = copy.deepcopy(manifest)
             if change == "remove":

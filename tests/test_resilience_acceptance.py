@@ -9,14 +9,16 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 from contextlib import contextmanager
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.request import urlopen
 
 from evals.evaluate_result import evaluate
 from evals.resilience_contract import check_resilience_contract
 
-from protocol.v2.e2e_protocol import load_manifest, save_manifest
+from protocol.v2.e2e_protocol import load_manifest, save_manifest, validate_run_policy
 from tests.test_availability_gate import gate_class
 from tests.test_composition_acceptance import COORDINATOR, FIXTURE, ROOT
 from tests.test_composition_execution import executable_manifest, receipt, runner
@@ -68,7 +70,8 @@ class ResilienceCoordinatorTests(unittest.TestCase):
         if label == "baseline":
             observed = {"status": 200, "order_id": request["inputs"]["order_id"]}
         else:
-            observed = self.gate.observe("lookup", request["inputs"]["order_id"])
+            observed = self.gate.observe("lookup", request["inputs"]["order_id"],
+                                         forward=lambda: (200, {"confirmed_order_id": order}))
         observations["lookups"].append(observed)
         return {**receipt(request, "unavailable" if observed["status"] == 503 else "passed"),
                 "public_lookup": observed}
@@ -76,7 +79,7 @@ class ResilienceCoordinatorTests(unittest.TestCase):
     def run_profile(self, *, abort=False, probe=None, controller=None, dispatch=None):
         return resilience_runner()(
             self.path, self.baseline, controller or self.gate,
-            probe or (lambda: self.gate.observe("health")),
+            probe or (lambda: self.gate.observe("health", forward=lambda: (200, {"backend_ready": True}))),
             dispatch or self.dispatch, self.observations.__getitem__, clock=self.clock, abort=abort,
         )
 
@@ -170,6 +173,45 @@ class ResilienceCoordinatorTests(unittest.TestCase):
         self.assertEqual(result["extensions"][-1]["data"]["state"]["status"], "failed")
         self.assertTrue(self.gate.discover()["healthy"])
         self.assertEqual(len(self.observations["fault"]["lookups"]), 1)
+
+    def test_verified_profile_requires_durable_public_health_proof(self):
+        candidate = copy.deepcopy(self.run_profile())
+        health = next(item for item in candidate["evidence"] if item.get("resilience_phase") == "rollback-verified")
+        del health["public_health"]
+        self.assertTrue(validate_run_policy(candidate))
+
+    def test_equal_looking_replacement_cannot_attest_rollback(self):
+        def interrupted(*_):
+            raise SystemExit("interrupted before apply")
+
+        self.gate.activate = interrupted
+        with self.assertRaises(SystemExit):
+            self.run_profile()
+        claimed = load_manifest(self.path)
+        draft = copy.deepcopy(claimed)
+        draft["extensions"].pop()
+        with self.assertRaisesRegex(Exception, "resilience"):
+            save_manifest(self.path, draft, claimed["run"]["revision"])
+        replacement = gate_class()("fixture-run", "fixture-gate", clock=self.clock)
+        resumed = self.run_profile(controller=replacement, probe=lambda: replacement.observe("health"))
+        self.assertEqual(resumed["extensions"][-1]["data"]["state"]["status"], "blocked")
+        self.assertFalse(replacement.history())
+        self.assertEqual(self.observations["fault"]["cleanup"], [])
+
+    def test_abort_after_persisted_recovery_runs_cleanup_and_closes(self):
+        profile_class = importlib.import_module("skills.e2e-testing.scripts.resilience").ProfileRun
+        save_event = profile_class.event
+
+        def stop_after_recovery(run, phase, **fields):
+            save_event(run, phase, **fields)
+            if phase == "recovered":
+                raise SystemExit("interrupted after recovery")
+
+        with patch.object(profile_class, "event", stop_after_recovery), self.assertRaises(SystemExit):
+            self.run_profile()
+        resumed = self.run_profile(abort=True)
+        self.assertEqual(resumed["extensions"][-1]["data"]["state"]["status"], "aborted")
+        self.assertEqual(self.observations["fault"]["cleanup"], ["order-fault"])
 
 
 @contextmanager
@@ -271,3 +313,20 @@ class ResilienceBrowserTests(unittest.TestCase):
                                  int(checkpoint == "active"))
                 if checkpoint == "active":
                     self.assertEqual(evaluate(case, root, "abort", state), [])
+
+    def test_controller_rejects_changed_duration_before_actuation(self):
+        with real_fixture() as (root, setup):
+            path = root / ".e2e/manifest.json"
+            manifest = load_manifest(path)
+            manifest["extensions"][-1]["data"]["duration_seconds"] = 1
+            manifest["authorizations"][-1]["duration_seconds"] = 1
+            save_manifest(path, manifest, manifest["run"]["revision"])
+            self.assertNotEqual(self.invoke(root).returncode, 0)
+            self.assertFalse(any(item["event"] == "activated" for item in self.observed(setup)["fault"]["gate_events"]))
+
+    def test_independent_oracle_records_final_public_status_instead_of_gate_admission(self):
+        with real_fixture() as (_, setup):
+            with self.assertRaises(HTTPError) as error:
+                urlopen(setup["public_origin"] + "/orders/order-999", timeout=3)
+            self.assertEqual(error.exception.code, 404)
+            self.assertEqual(self.observed(setup)["fault"]["lookups"][0]["status"], 404)

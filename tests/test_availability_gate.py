@@ -24,7 +24,10 @@ class AvailabilityGateTests(unittest.TestCase):
         }
 
     def gate(self, environment="env-a"):
-        return gate_class()(environment, "gate-a", clock=lambda: self.now)
+        gate = gate_class()(environment, "gate-a", clock=lambda: self.now)
+        if environment == self.grant["environment_id"]:
+            self.grant["generation_id"] = gate.discover()["generation_id"]
+        return gate
 
     def test_explicit_restore_retains_identity_and_history(self):
         gate = self.gate()
@@ -83,3 +86,9 @@ class AvailabilityGateTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             gate.restore(other, "fault-b")
         self.assertEqual(gate.observe("health")["status"], 503)
+
+    def test_public_health_accounts_for_backend_readiness(self):
+        gate = self.gate()
+        record = gate.observe("health", forward=lambda: (503, {"backend_ready": False}))
+        self.assertEqual((record["status"], record["gate_status"], record["backend_ready"]), (503, 200, False))
+        self.assertEqual(gate.history(), [record])

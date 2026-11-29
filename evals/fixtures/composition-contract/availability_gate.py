@@ -3,6 +3,7 @@
 import math
 import threading
 import time
+import uuid
 
 
 CAPABILITY = "fulfillment-availability"
@@ -17,6 +18,7 @@ class AvailabilityGate:
     def __init__(self, environment_id, gate_id, *, clock=time.time):
         self.environment_id = environment_id
         self.gate_id = gate_id
+        self.generation_id = f"generation-{uuid.uuid4()}"
         self.clock = clock
         self._lock = threading.Lock()
         self._operations = {}
@@ -27,6 +29,7 @@ class AvailabilityGate:
     def _identity(self):
         return {
             "environment_id": self.environment_id, "gate_id": self.gate_id,
+            "generation_id": self.generation_id,
             "tier": "local", "capability": CAPABILITY, "version": VERSION,
             "route": ROUTE,
         }
@@ -122,7 +125,7 @@ class AvailabilityGate:
                 reason = "explicit"
             return self._close(operation_id, entry, reason, now).copy()
 
-    def observe(self, kind, order_id=None):
+    def observe(self, kind, order_id=None, *, forward=None):
         if (kind == "lookup" and not isinstance(order_id, str)) or (
             kind == "health" and order_id is not None
         ) or kind not in ("lookup", "health"):
@@ -130,7 +133,9 @@ class AvailabilityGate:
         with self._lock:
             now = self.clock()
             self._expire(now)
-            details = {"status": 503 if self._activation is not None else 200}
+            gate_status = 503 if self._activation is not None else 200
+            status, public = forward() if gate_status == 200 and forward is not None else (gate_status, {})
+            details = {**public, "status": status, "gate_status": gate_status}
             if kind == "lookup":
                 details["order_id"] = order_id
             return self._record(self._latest, kind, now, **details).copy()

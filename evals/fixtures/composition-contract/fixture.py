@@ -109,11 +109,13 @@ def serve(args):
 
 
 def prepare(protocol_path, storefront, fulfillment, *, manifest_name="manifest.json",
-            resilience_profile=None, publish_ready=True):
+            resilience_profile=None, publish_ready=True, run_id=None):
     spec = importlib.util.spec_from_file_location("fixture_protocol", protocol_path)
     protocol = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(protocol)
     manifest = protocol.new_manifest(str(Path.cwd()), mode="verify")
+    if run_id is not None:
+        manifest["run"]["id"] = run_id
     manifest["run"]["attempt_budget"].update(verification=3, wall_clock_seconds=90)
     expires = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()
     systems, units, checks, nodes, approvals = [], [], [], [], []

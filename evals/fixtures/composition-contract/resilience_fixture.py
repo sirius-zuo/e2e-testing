@@ -50,9 +50,12 @@ def serve_gate(args):
                 fixture.send(self, {"ready": ready}, status=200 if ready else 503)
                 return
             if self.path == "/health":
-                evidence = gate.observe("health")
-                ready = evidence["status"] == 200 and _json_readiness(args.backend, "/ready", {}).get("ready") is True
-                fixture.send(self, evidence, status=200 if ready else 503)
+                def health_result():
+                    ready = _json_readiness(args.backend, "/ready", {}).get("ready") is True
+                    return (200 if ready else 503), {"backend_ready": ready}
+
+                evidence = gate.observe("health", forward=health_result)
+                fixture.send(self, evidence, status=evidence["status"])
                 return
             if self.path in {"/fixture/observations", "/fixture/resilience-observations"}:
                 storefront = fixture.call(args.storefront, "/fixture/observations")
@@ -71,16 +74,20 @@ def serve_gate(args):
             if not match:
                 fixture.send(self, {}, status=404)
                 return
-            evidence = gate.observe("lookup", match[1])
-            if evidence["status"] == 503:
-                fixture.send(self, {"order_id": match[1], "gate_observation": evidence}, status=503)
-                return
-            try:
-                value = fixture.call(args.backend, self.path)
-            except HTTPError as error:
-                fixture.send(self, {}, status=error.code)
-                return
-            fixture.send(self, {**value, "gate_observation": evidence})
+            value = {}
+
+            def lookup_result():
+                try:
+                    value.update(fixture.call(args.backend, self.path))
+                except HTTPError as error:
+                    return error.code, {}
+                except OSError:
+                    return 503, {}
+                confirmed = value.get("order_id") == match[1] and value.get("status") == "received"
+                return 200, {"confirmed_order_id": match[1]} if confirmed else {}
+
+            evidence = gate.observe("lookup", match[1], forward=lookup_result)
+            fixture.send(self, {"order_id": match[1], **value, "gate_observation": evidence}, status=evidence["status"])
 
     class Control(BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -113,8 +120,11 @@ def serve_gate(args):
                 fixture.send(self, {}, status=404)
                 return
             try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 0 < length <= 8192 or json.loads(self.rfile.read(length)) != grant:
+                    raise ValueError("control request does not match the fixture-issued grant")
                 response = command(grant, grant["operation_id"])
-            except ValueError:
+            except (ValueError, OSError):
                 fixture.send(self, {}, status=409)
             else:
                 fixture.send(self, response)
@@ -122,10 +132,13 @@ def serve_gate(args):
     with ThreadingHTTPServer(("127.0.0.1", args.port), Public) as public, (
         ThreadingHTTPServer(("127.0.0.1", 0), Control)
     ) as control:
+        public_origin = f"http://127.0.0.1:{public.server_port}"
+        if grant is not None:
+            grant.update(target_ref=public_origin, generation_id=gate.generation_id)
         thread = threading.Thread(target=control.serve_forever, daemon=True)
         thread.start()
         print(json.dumps({
-            "public_origin": f"http://127.0.0.1:{public.server_port}",
+            "public_origin": public_origin,
             "control_origin": f"http://127.0.0.1:{control.server_port}",
         }), flush=True)
         try:
@@ -150,11 +163,14 @@ def launch(args):
     environment_id = f"fixture-{uuid.uuid4()}"
     gate_id = f"gate-{uuid.uuid4()}"
     operation_id = f"operation-{uuid.uuid4()}"
+    run_id = f"run-{uuid.uuid4()}"
     now = time.time()
     grant = {
         "environment_id": environment_id, "gate_id": gate_id, "operation_id": operation_id,
         "capability": CAPABILITY, "version": VERSION, "route": ROUTE, "tier": "local",
         "duration_seconds": DURATION, "activate_before": now + 180, "restore_before": now + 230,
+        "run_id": run_id, "system_id": "system-fulfillment",
+        "controller_version": VERSION, "rollback_policy": "restore-and-probe",
     }
 
     def on_terminate(*_):
@@ -211,7 +227,8 @@ def launch(args):
             "fault_class": "dependency", "rollback_policy": "restore-and-probe",
             "state": {"status": "pending", "events": []},
         }
-        fixture.prepare(protocol, storefront, access["public_origin"], resilience_profile=profile, publish_ready=False)
+        fixture.prepare(protocol, storefront, access["public_origin"],
+                        resilience_profile=profile, publish_ready=False, run_id=run_id)
         credential = STATE / "resilience-control"
         with os.fdopen(os.open(credential, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as handle:
             handle.write(authority)

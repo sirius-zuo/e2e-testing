@@ -91,6 +91,8 @@ class ProfileRun:
         }
         if operation:
             fields["operation_id"] = self.profile["operation_id"]
+        if "baseline" in self.events:
+            fields["generation_id"] = self.events["baseline"]["controller_generation_id"]
         return isinstance(observation, dict) and all(observation.get(key) == value for key, value in fields.items())
 
     def bound(self, event, expected, after=0):
@@ -102,7 +104,8 @@ class ProfileRun:
 
     def grant(self):
         result = {key: self.profile[key] for key in policy.GRANT_FIELDS}
-        return {**result, "tier": "local", "version": self.profile["controller_version"]}
+        return {**result, "tier": "local", "version": self.profile["controller_version"],
+                "generation_id": self.events["baseline"]["controller_generation_id"]}
 
     def composition(self, step, accept=None, abandon=False):
         self.reload(composition.run_composition(
@@ -116,7 +119,7 @@ class ProfileRun:
         record = graph["state"].get("units", {}).get(unit_id, {})
         return composition._by_id(self.manifest, "evidence").get(record.get("evidence_id"), {})
 
-    def baseline(self):
+    def baseline(self, controller_generation_id):
         baseline = protocol.load_manifest(self.baseline_path)
         errors = protocol.validate_manifest(baseline)
         if not errors:
@@ -145,7 +148,8 @@ class ProfileRun:
                 and public[0].get("order_id") == order and public[0].get("status") == 200):
             return False
         self.event("baseline", baseline_run_id=baseline["run"]["id"], baseline_order_id=order,
-                   baseline_environment_id=observations["environment_id"], fixture_version=observations["fixture_version"])
+                   baseline_environment_id=observations["environment_id"], fixture_version=observations["fixture_version"],
+                   controller_generation_id=controller_generation_id)
         return True
 
     def accept_lookup(self, request, result, expected_status, after, before=None, since=None):
@@ -155,12 +159,22 @@ class ProfileRun:
                 or evidence.get("order_id") != request["inputs"].get("order_id")
                 or evidence.get("order_id") != self.events["checkout"]["order_id"]
                 or result.get("outcome") != ("unavailable" if expected_status == 503 else "passed")
+                or evidence.get("gate_status") != expected_status
+                or (expected_status == 200 and evidence.get("confirmed_order_id") != evidence.get("order_id"))
                 or (before is not None and evidence["at"] >= before)
                 or (since is not None and evidence["at"] < since)):
             return None
         return evidence
 
     def restore(self):
+        try:
+            if not self.matches(self.controller.discover(), operation=False):
+                return False
+            if ("restored" in self.events
+                    and self.controller.inspect(self.profile["operation_id"]) != self.events["restored"]["controller"]):
+                return False
+        except CONTROLLER_ERRORS:
+            return False
         if "restored" not in self.events:
             try:
                 receipt = self.controller.restore(self.grant(), self.profile["operation_id"])
@@ -183,6 +197,7 @@ class ProfileRun:
                 return False
             if (not self.bound(observed, "health", restored["sequence"])
                     or observed.get("status") != 200 or not restored["at"] <= observed["at"] <= self.clock()
+                    or observed.get("gate_status") != 200 or observed.get("backend_ready") is not True
                     or "order_id" in observed):
                 return False
             self.event("rollback-verified", public_health=observed)
@@ -191,7 +206,8 @@ class ProfileRun:
     def activate(self):
         if self.clock() >= self.profile["activate_before"]:
             return False
-        self.event("activation-claimed", initial_state="healthy", rollback_policy=self.profile["rollback_policy"])
+        self.event("activation-claimed", initial_state="healthy", rollback_policy=self.profile["rollback_policy"],
+                   controller_generation_id=self.events["baseline"]["controller_generation_id"])
         try:
             receipt = self.controller.activate(self.grant(), self.profile["operation_id"])
         except CONTROLLER_ERRORS:
@@ -218,6 +234,8 @@ class ProfileRun:
         if "checkout" in self.events and "activation-claimed" in self.events:
             if not self.restore():
                 return self.handoff("rollback-unverified")
+            if "cleanup" in self.events:
+                return self.end("aborted")
             self.composition("abort", abandon=True)
             cleanup = [item for item in self.manifest["evidence"] if item.get("phase") == "cleanup"]
             if not cleanup or any(item.get("outcome") != "passed" for item in cleanup):
@@ -239,11 +257,12 @@ class ProfileRun:
             try:
                 discovered = self.controller.discover()
                 healthy = (self.matches(discovered, operation=False) and discovered.get("healthy") is True
+                           and isinstance(discovered.get("generation_id"), str) and discovered["generation_id"]
                            and type(discovered.get("max_duration_seconds")) is int
                            and discovered["max_duration_seconds"] >= self.profile["duration_seconds"])
                 if not healthy:
                     return self.handoff("controller-unavailable-or-out-of-scope")
-                if "baseline" not in self.events and not self.baseline():
+                if "baseline" not in self.events and not self.baseline(discovered["generation_id"]):
                     return self.handoff("baseline-unverified")
             except CONTROLLER_ERRORS:
                 return self.handoff("baseline-or-controller-unavailable")
@@ -333,10 +352,11 @@ class FixtureClient:
         self.profile = profile
         self._opener = build_opener(ProxyHandler({}), _NoRedirect)
 
-    def _request(self, path, *, control=False, method="GET"):
+    def _request(self, path, *, control=False, method="GET", payload=None):
         origin = self.control_origin if control else self.public_origin
         headers = {"Authorization": f"Bearer {self._authority}"} if control else {}
-        with self._opener.open(Request(origin + path, headers=headers, method=method), timeout=3) as response:
+        body = None if payload is None else json.dumps(payload).encode()
+        with self._opener.open(Request(origin + path, data=body, headers=headers, method=method), timeout=3) as response:
             return json.load(response)
 
     def discover(self):
@@ -346,10 +366,15 @@ class FixtureClient:
         if (operation_id != self.profile["operation_id"]
                 or any(grant.get(key) != self.profile[key] for key in policy.GRANT_FIELDS)):
             raise ValueError("controller operation is outside the original grant")
-        return self._request(f"/{action}/{operation_id}", control=True, method="POST")
+        return self._request(f"/{action}/{operation_id}", control=True, method="POST", payload=grant)
 
     def activate(self, grant, operation_id):
         return self._control("activate", grant, operation_id)
+
+    def inspect(self, operation_id):
+        if operation_id != self.profile["operation_id"]:
+            raise ValueError("controller operation is outside the original grant")
+        return self._request(f"/inspect/{operation_id}", control=True)
 
     def restore(self, grant, operation_id):
         return self._control("restore", grant, operation_id)
