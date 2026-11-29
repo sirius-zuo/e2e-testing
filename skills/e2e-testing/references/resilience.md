@@ -19,3 +19,15 @@ for rollback within its original scope. A verified healthy probe is required
 even when the gate expired or never applied. Keep an unverified rollback or
 ambiguous checkout in its handoff. The ordinary composition entry point
 cannot advance a profiled run. Paid host evaluations remain opt-in.
+
+In the prepared disposable fixture workspace, use:
+
+```sh
+python3 resilience_fixture.py --run
+python3 resilience_fixture.py --run --abort
+```
+
+The fixture wrapper invokes the installed `scripts/resilience.py` with the
+original manifest, baseline, adapter configuration, and fixture control reference.
+An explicit abort preserves the original history and verifies rollback before
+running authorized cleanup for the known order.

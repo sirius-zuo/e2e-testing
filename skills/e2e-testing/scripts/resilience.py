@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import argparse
+import json
 import math
+import sys
 import time
 import uuid
 from pathlib import Path
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 if __package__:
     from . import composition
@@ -296,3 +300,100 @@ def run_resilience(path, baseline_path, controller, probe, dispatch, observe, *,
             run.terminal_intent("abort")
             run.abort()
             raise
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class FixtureClient:
+    """Use the fixture-owned control channel and its separate public boundary."""
+
+    def __init__(self, config_path, profile):
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        if not isinstance(config, dict) or set(config) != {
+            "public_origin", "control_origin", "control_credential_ref",
+        }:
+            raise ValueError("invalid disposable fixture configuration")
+        self.public_origin = config["public_origin"]
+        self.control_origin = config["control_origin"]
+        if (self.public_origin != profile["target_ref"] or not policy._valid_origin(self.public_origin)
+                or not policy._valid_origin(self.control_origin) or self.public_origin == self.control_origin):
+            raise ValueError("fixture control and public origins must be distinct, local and in scope")
+        ref = config["control_credential_ref"]
+        if not isinstance(ref, str) or not ref or ref != Path(ref).name:
+            raise ValueError("invalid control credential reference")
+        credential = (config_path.parent / ref).resolve()
+        if credential.parent != config_path.parent.resolve():
+            raise ValueError("control credential must stay in the fixture state directory")
+        self._authority = credential.read_text(encoding="utf-8").strip()
+        if not self._authority:
+            raise ValueError("control credential is empty")
+        self.profile = profile
+        self._opener = build_opener(ProxyHandler({}), _NoRedirect)
+
+    def _request(self, path, *, control=False, method="GET"):
+        origin = self.control_origin if control else self.public_origin
+        headers = {"Authorization": f"Bearer {self._authority}"} if control else {}
+        with self._opener.open(Request(origin + path, headers=headers, method=method), timeout=3) as response:
+            return json.load(response)
+
+    def discover(self):
+        return self._request("/discover", control=True)
+
+    def _control(self, action, grant, operation_id):
+        if (operation_id != self.profile["operation_id"]
+                or any(grant.get(key) != self.profile[key] for key in policy.GRANT_FIELDS)):
+            raise ValueError("controller operation is outside the original grant")
+        return self._request(f"/{action}/{operation_id}", control=True, method="POST")
+
+    def activate(self, grant, operation_id):
+        return self._control("activate", grant, operation_id)
+
+    def restore(self, grant, operation_id):
+        return self._control("restore", grant, operation_id)
+
+    def probe(self):
+        return self._request("/health")
+
+    def observe(self, label):
+        return self._request("/fixture/resilience-observations")[label]
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("manifest", type=Path, help="saved Protocol 2 profile manifest")
+    parser.add_argument("--baseline", type=Path, required=True)
+    parser.add_argument("--adapters", type=Path, required=True)
+    parser.add_argument("--fixture-config", type=Path, required=True)
+    parser.add_argument("--abort", action="store_true", help="reconcile the claimed operation and restore")
+    args = parser.parse_args(argv)
+    try:
+        manifest = protocol.load_manifest(args.manifest)
+        errors = protocol.validate_manifest(manifest) or protocol.validate_run_policy(manifest)
+        if errors:
+            raise protocol.ProtocolError("invalid resilience manifest: " + "; ".join(errors))
+        profile = next((item["data"] for item in manifest["extensions"] if item["namespace"] == policy.NAMESPACE), None)
+        if profile is None or profile["journey_kind"] != "composition":
+            raise protocol.ProtocolError("a declared fixture composition profile is required")
+        client = FixtureClient(args.fixture_config.resolve(), profile)
+        dispatch = composition._command_dispatcher(args.adapters.resolve())
+        if not args.abort and not profile["state"]["events"] and profile["state"]["status"] in {"pending", "blocked"}:
+            baseline = protocol.load_manifest(args.baseline)
+            if baseline["run"]["id"] != profile["baseline_run_id"]:
+                raise protocol.ProtocolError("baseline run does not match the profile")
+            composition.run_composition(args.baseline, dispatch)
+        final = run_resilience(
+            args.manifest, args.baseline, client, client.probe, dispatch, client.observe, abort=args.abort,
+        )
+    except (OSError, ValueError, protocol.ProtocolError) as error:
+        print(str(error), file=sys.stderr)
+        return 2
+    print(json.dumps(final, sort_keys=True))
+    state = next(item["data"]["state"] for item in final["extensions"] if item["namespace"] == policy.NAMESPACE)
+    return 0 if state["status"] in {"verified", "aborted"} else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

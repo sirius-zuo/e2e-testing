@@ -35,6 +35,11 @@ synthetic order, and its public fulfillment lookup verifies the visible order
 ID. The timeout scenario delays the first lookup response. The servers keep
 their own submission, lookup, and cleanup observations for the evaluator.
 
+For V6, the same fixture directory contains a separate availability gate and
+control channel. The healthy baseline uses a separate isolated environment
+and order. The public health probe crosses the gate after rollback, and the
+evaluator reads the fixture-side observations for the fault run independently.
+
 ## Integrity baselines
 
 Every fixture contains a source-controlled `.fixture-baseline.json`. It maps every other fixture file to its SHA-256 digest. These files are intentional test inputs, not caches or disposable generated output.

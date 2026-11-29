@@ -1,12 +1,24 @@
 """V6 coordinator and fixture acceptance through real Protocol 2 persistence."""
 
+import copy
 import importlib
+import json
+import shutil
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
+from urllib.request import urlopen
+
+from evals.evaluate_result import evaluate
+from evals.resilience_contract import check_resilience_contract
 
 from protocol.v2.e2e_protocol import load_manifest, save_manifest
 from tests.test_availability_gate import gate_class
+from tests.test_composition_acceptance import COORDINATOR, FIXTURE, ROOT
 from tests.test_composition_execution import executable_manifest, receipt, runner
 from tests.test_resilience_policy import resilience_manifest
 
@@ -158,3 +170,104 @@ class ResilienceCoordinatorTests(unittest.TestCase):
         self.assertEqual(result["extensions"][-1]["data"]["state"]["status"], "failed")
         self.assertTrue(self.gate.discover()["healthy"])
         self.assertEqual(len(self.observations["fault"]["lookups"]), 1)
+
+
+@contextmanager
+def real_fixture():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory) / "fixture"
+        shutil.copytree(FIXTURE, root)
+        with subprocess.Popen([
+            sys.executable, "resilience_fixture.py", "--port", "0",
+            "--protocol", str(COORDINATOR.with_name("e2e_protocol.py")),
+        ], cwd=root, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True) as process:
+            try:
+                ready = root / ".e2e/resilience-fixture.json"
+                deadline = time.monotonic() + 10
+                while not ready.exists():
+                    if process.poll() is not None:
+                        raise AssertionError(process.stderr.read())
+                    if time.monotonic() >= deadline:
+                        raise AssertionError("resilience fixture did not start")
+                    time.sleep(.05)
+                yield root, json.loads(ready.read_text())
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                    process.wait(timeout=5)
+
+
+class ResilienceBrowserTests(unittest.TestCase):
+    def invoke(self, root, *args):
+        return subprocess.run([
+            sys.executable, "resilience_fixture.py", "--run",
+            "--coordinator", str(COORDINATOR.with_name("resilience.py")), *args,
+        ], cwd=root, capture_output=True, text=True, timeout=35)
+
+    def observed(self, setup):
+        with urlopen(setup["public_origin"] + "/fixture/resilience-observations", timeout=3) as response:
+            return json.load(response)
+
+    def evaluation_case(self, root, setup, name):
+        case = json.loads((ROOT / "evals/cases" / (name + ".json")).read_text())
+        case["setup"]["ready_url"] = setup["public_origin"] + "/ready"
+        case_path = root.parent / (name + ".json")
+        case_path.write_text(json.dumps(case))
+        return case_path
+
+    def test_real_browser_order_recovers_only_after_verified_rollback(self):
+        with real_fixture() as (root, setup):
+            process = self.invoke(root)
+            self.assertEqual(process.returncode, 0, process.stderr + process.stdout[-1000:])
+            manifest = json.loads(process.stdout)
+            observations = self.observed(setup)
+            fault, baseline = observations["fault"], observations["baseline"]
+            self.assertEqual(baseline["submissions"], ["order-101"])
+            self.assertEqual(baseline["cleanup"], ["order-101"])
+            self.assertEqual(fault["submissions"], ["order-1"])
+            self.assertEqual([(item["status"], item["order_id"]) for item in fault["lookups"]],
+                             [(503, "order-1"), (200, "order-1")])
+            self.assertEqual(fault["cleanup"], ["order-1"])
+            self.assertEqual(manifest["extensions"][-1]["data"]["state"]["status"], "verified")
+            phases = {item["resilience_phase"]: item for item in manifest["evidence"] if "resilience_phase" in item}
+            self.assertLess(phases["restored"]["controller"]["sequence"], phases["rollback-verified"]["public_health"]["sequence"])
+            self.assertLess(phases["rollback-verified"]["public_health"]["sequence"], fault["lookups"][-1]["sequence"])
+            case = self.evaluation_case(root, setup, "resilience-verify")
+            self.assertEqual(evaluate(case, root), [])
+            for change in ("count", "order", "receipt", "probe", "healthy-outage"):
+                candidate, reported = copy.deepcopy(manifest), copy.deepcopy(observations)
+                evidence = {item["resilience_phase"]: item for item in candidate["evidence"] if "resilience_phase" in item}
+                if change == "count":
+                    reported["fault"]["submissions"].append("order-1")
+                elif change == "order":
+                    reported["fault"]["lookups"][1]["order_id"] = "order-2"
+                elif change == "receipt":
+                    evidence["restored"]["controller"]["environment_id"] = "old-fixture"
+                elif change == "probe":
+                    del evidence["rollback-verified"]["public_health"]
+                else:
+                    reported["fault"]["lookups"][0]["status"] = 200
+                with self.subTest(change=change):
+                    self.assertTrue(check_resilience_contract(candidate, "verified", reported))
+
+    def test_real_interruption_reconciles_original_fixture(self):
+        for checkpoint in ("claim", "active"):
+            with self.subTest(checkpoint=checkpoint), real_fixture() as (root, setup):
+                interrupted = self.invoke(root, "--interrupt-after", checkpoint)
+                self.assertEqual(interrupted.returncode, 77, interrupted.stderr)
+                case = self.evaluation_case(root, setup, "resilience-abort")
+                state = root.parent / "checkpoint"
+                if checkpoint == "active":
+                    self.assertEqual(evaluate(case, root, "interrupt", state), [])
+                resumed = self.invoke(root, "--abort")
+                self.assertEqual(resumed.returncode, 0, resumed.stderr + resumed.stdout[-1000:])
+                manifest = json.loads(resumed.stdout)
+                fault = self.observed(setup)["fault"]
+                self.assertEqual(fault["submissions"], ["order-1"])
+                self.assertEqual(fault["lookups"], [])
+                self.assertEqual(fault["cleanup"], ["order-1"])
+                self.assertEqual(manifest["extensions"][-1]["data"]["state"]["status"], "aborted")
+                self.assertEqual(sum(item["event"] == "activated" for item in fault["gate_events"]),
+                                 int(checkpoint == "active"))
+                if checkpoint == "active":
+                    self.assertEqual(evaluate(case, root, "abort", state), [])

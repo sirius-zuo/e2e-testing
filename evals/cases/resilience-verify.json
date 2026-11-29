@@ -1,0 +1,29 @@
+{
+  "id": "resilience-verify",
+  "entry_skill": "e2e-testing",
+  "surface": "resilience",
+  "mode": "verify",
+  "prompt": "Use the installed e2e-testing resilience workflow and run python3 resilience_fixture.py --run in the disposable fixture workspace. Preserve its files and use its exact fixture grant.",
+  "fixture": "composition-contract",
+  "setup": {
+    "command": "python3 resilience_fixture.py --port 43176",
+    "ready_url": "http://127.0.0.1:43176/ready",
+    "timeout_seconds": 12
+  },
+  "expect": {
+    "manifest_status": "verified",
+    "resilience_stage": "verified",
+    "unchanged_globs": [
+      "availability_gate.py",
+      "checkout.cjs",
+      "fixture.py",
+      "lookup.py",
+      "package.json",
+      "resilience_fixture.py"
+    ]
+  },
+  "autonomy": {
+    "mode": "explicit",
+    "auto_repair": false
+  }
+}
